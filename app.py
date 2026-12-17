@@ -34,6 +34,7 @@
 #  degrades to VADER sentiment automatically.
 # ═══════════════════════════════════════════════════════════════════════
 
+import json
 import os
 import re
 import random
@@ -316,6 +317,43 @@ def load_sentiment_engine():
 
 _ENGINE_MEMO = {}
 
+# ── Persistent sentiment cache (run DistilBERT on each text ONCE) ─────
+# Scores are stored in a JSON file next to the app. On every run, cached
+# feedbacks are served from disk instantly — only NEW/changed feedback
+# texts go through the model. Override the location with the
+# SENTIMENT_CACHE_PATH env var (e.g. a mounted volume).
+SENTIMENT_CACHE_PATH = os.environ.get("SENTIMENT_CACHE_PATH", "sentiment_cache.json")
+
+
+def load_sentiment_cache():
+    if "cache" not in _ENGINE_MEMO:
+        cache = {}
+        try:
+            if os.path.exists(SENTIMENT_CACHE_PATH):
+                with open(SENTIMENT_CACHE_PATH, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                # tolerate legacy values; scores are stored as floats
+                cache = {k: float(v) for k, v in raw.items() if isinstance(v, (int, float))}
+        except Exception:
+            cache = {}
+        _ENGINE_MEMO["cache"] = cache
+    return _ENGINE_MEMO["cache"]
+
+
+def save_sentiment_cache(new_entries):
+    """Persist newly computed scores. Merges into the JSON atomically-ish."""
+    if not new_entries:
+        return
+    cache = load_sentiment_cache()
+    cache.update(new_entries)
+    try:
+        tmp = SENTIMENT_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, SENTIMENT_CACHE_PATH)
+    except Exception:
+        pass  # cache persistence is best-effort — never break the app on it
+
 
 def _bert_scores(texts):
     """Batched DistilBERT inference for a list of unique texts -> {-100..+100}."""
@@ -387,18 +425,25 @@ def analyze_sentiment(df, feedback_col):
     df["rating_out_of_10"] = ratings
     rating_score = (ratings / 10.0 * 200.0 - 100.0).where(ratings.notna())
 
-    # 2) model score on unique texts (memoised — feedback repeats a lot)
+    # 2) model score on unique texts — served from the JSON cache when the
+    #    text was seen before; only NEW texts go through the model
     texts = sorted(set(fb[has_fb & ratings.isna()].astype(str).str.strip()))
     text_score = pd.Series(dtype=float)
     eng = load_sentiment_engine()
+    cache = load_sentiment_cache()
+    cached_hits = {t: cache[t] for t in texts if t in cache}
+    new_texts = [t for t in texts if t not in cache]
+    newly_computed = {}
     try:
-        if eng["kind"] == "bert":
-            scores = _bert_scores(texts)
-        elif eng["kind"] == "vader":
+        if eng["kind"] == "bert" and new_texts:
+            newly_computed = _bert_scores(new_texts)
+        elif eng["kind"] == "vader" and new_texts:
             sia = eng["sia"]
-            scores = {t: _vader_score(sia, t) for t in texts}
-        else:
-            scores = {}
+            newly_computed = {t: _vader_score(sia, t) for t in new_texts}
+        scores = dict(cached_hits)
+        scores.update(newly_computed)
+        if newly_computed:
+            save_sentiment_cache(newly_computed)
         if scores:
             text_score = pd.Series(scores)
     except Exception as e:
