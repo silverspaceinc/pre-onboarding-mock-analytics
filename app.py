@@ -34,6 +34,7 @@
 #  degrades to VADER sentiment automatically.
 # ═══════════════════════════════════════════════════════════════════════
 
+import io
 import json
 import os
 import re
@@ -596,8 +597,10 @@ st.markdown(
       <a href="#sec-feedback">💬 All Feedback</a>
       <a href="#sec-completed">5 · Completed</a>
       <a href="#sec-pending">6 · Pending</a>
-      <a href="#sec-insights">7 · Insights</a>
-      <a href="#sec-export">8 · Export</a>
+      <a href="#sec-cancelled">7 · Cancelled</a>
+      <a href="#sec-insights">8 · Insights</a>
+      <a href="#sec-tier">🏆 Candidate Tier</a>
+      <a href="#sec-export">10 · Export</a>
     </div>
     """,
     unsafe_allow_html=True,
@@ -879,9 +882,25 @@ else:
         p3.metric("Waiting ≥ 7 Days", overdue)
         st.caption("Older pending sessions bubble up by date — chase the ≥ 7 days ones first.")
 
+# ── Cancelled sessions — for the record ───────────────────────────────
+st.markdown('<a id="sec-cancelled"></a>', unsafe_allow_html=True)
+st.markdown("## 7 · Cancelled sessions")
+
+canc = fdf[fdf["task_status"] == "cancelled"].copy()
+if canc.empty:
+    st.success("No cancelled sessions in this selection 🎉")
+else:
+    c_list_cols = [c for c in [CAND_COL, EXPERT_COL, TECH_COL, "date"] if c and c in canc.columns]
+    ctable = canc[c_list_cols]
+    if "date" in ctable.columns:
+        ctable = ctable.sort_values("date", ascending=False)
+    ctable = ctable.rename(columns={c: c.replace("_", " ").title() for c in ctable.columns})
+    st.dataframe(ctable, use_container_width=True, height=300, hide_index=True)
+    st.caption(f"{len(ctable)} cancelled sessions in this selection.")
+
 # ── Section 6: extra insights ─────────────────────────────────────────
 st.markdown('<a id="sec-insights"></a>', unsafe_allow_html=True)
-st.markdown("## 7 · Additional insights")
+st.markdown("## 8 · Additional insights")
 
 i1, i2, i3 = st.columns(3)
 
@@ -919,9 +938,119 @@ with i3:
     else:
         st.success("No negative feedback in this selection 🎉")
 
+# ── Candidate Tier List (OLAP-style: incremental, cached in JSON) ─────
+TIER_CACHE_PATH = os.environ.get("TIER_CACHE_PATH", "candidate_tier_cache.json")
+TIER_DEFS = [  # (tier, min_score_inclusive, color)
+    ("S", 80,  "#ff7f7f"), ("A", 40, "#ffbf7f"), ("B", 0, "#ffdf7f"),
+    ("C", -40, "#ffff7f"), ("D", -101, "#bfff7f"),
+]
+
+
+def tier_of(avg_score):
+    for t, lo, _ in TIER_DEFS:
+        if avg_score >= lo:
+            return t
+    return "D"
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Updating candidate tier cache...")
+def update_tier_cache(df_bytes, cand_col):
+    """OLAP-style incremental rollup: only candidates missing from the JSON
+    cache get computed; everything else is served as-is. No model calls —
+    sentiment scores are already computed/cached upstream."""
+    import io
+    df = pd.read_pickle(io.BytesIO(df_bytes))
+    tier_cache = {}
+    try:
+        if os.path.exists(TIER_CACHE_PATH):
+            with open(TIER_CACHE_PATH, "r", encoding="utf-8") as f:
+                tier_cache = json.load(f)
+    except Exception:
+        tier_cache = {}
+
+    known = set(tier_cache.keys())
+    added = 0
+    if cand_col and not df.empty:
+        for cand, g in df.groupby(cand_col):
+            name = str(cand)
+            if name in known:
+                continue  # already in OLAP data — skip
+            scores = pd.to_numeric(g["sentiment_score"], errors="coerce").dropna()
+            if scores.empty:
+                continue
+            avg = round(float(scores.mean()), 1)
+            tier_cache[name] = {
+                "avg_sentiment": avg,
+                "sessions": int(len(scores)),
+                "label": sentiment_label(avg),
+                "tier": tier_of(avg),
+            }
+            added += 1
+        try:
+            tmp = TIER_CACHE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(tier_cache, f, ensure_ascii=False)
+            os.replace(tmp, TIER_CACHE_PATH)
+        except Exception:
+            pass
+    return tier_cache, added
+
+
+st.markdown('<a id="sec-tier"></a>', unsafe_allow_html=True)
+st.markdown("## 9 · Candidate Tier List")
+st.caption("S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 · C ≥ −40 · D < −40). "
+           "Built OLAP-style: each candidate is scored once and stored in "
+           "`candidate_tier_cache.json` — returning candidates are never re-analyzed, "
+           "only new ones get added.")
+
+if sdf.empty or not CAND_COL:
+    st.info("Tier list needs analysed feedback — none in this selection.")
+else:
+    tier_bytes = io.BytesIO(sdf[[CAND_COL, "sentiment_score"]].to_pickle())
+    tier_cache, tier_added = update_tier_cache(tier_bytes, CAND_COL)
+    if tier_added:
+        st.caption(f"🆕 {tier_added} new candidate(s) added to the tier cache this run.")
+
+    buckets = {t: [] for t, _, _ in TIER_DEFS}
+    for name, info in tier_cache.items():
+        buckets.setdefault(info.get("tier", "D"), []).append(
+            (name, info.get("avg_sentiment", 0)))
+
+    rows_html = ""
+    empty_slot = "<span style='opacity:0.4;font-size:0.85rem'>— no candidates yet —</span>"
+    for t, _, color in TIER_DEFS:
+        members = sorted(buckets.get(t, []), key=lambda x: -x[1])
+        chips = "".join(
+            f"<span title='score {s:+.0f}' style='display:inline-block;margin:3px;"
+            f"padding:4px 10px;border-radius:8px;background:rgba(255,255,255,0.08);"
+            f"border:1px solid rgba(255,255,255,0.18);font-size:0.85rem'>"
+            f"{name}&nbsp;<b style='opacity:0.65'>{s:+.0f}</b></span>"
+            for name, s in members)
+        slot_html = chips if chips else empty_slot
+        rows_html += (
+            f"<div style='display:flex;margin-bottom:6px'>"
+            f"<div style='flex:0 0 64px;display:flex;align-items:center;justify-content:center;"
+            f"background:{color};color:#1a1a1a;font-weight:800;font-size:1.6rem;"
+            f"border-radius:8px 0 0 8px'>{t}</div>"
+            f"<div style='flex:1;min-height:56px;padding:6px 10px;overflow-y:auto;"
+            f"background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);"
+            f"border-radius:0 8px 8px 0'>{slot_html}"
+            f"</div></div>")
+    st.markdown(rows_html, unsafe_allow_html=True)
+
+    tier_tbl = pd.DataFrame(
+        [{"Candidate": n, "Tier": i.get("tier"), "Avg Sentiment": i.get("avg_sentiment"),
+          "Sessions": i.get("sessions"), "Label": i.get("label")}
+         for n, i in sorted(tier_cache.items(), key=lambda kv: -kv[1].get("avg_sentiment", -999))])
+    if not tier_tbl.empty:
+        st.dataframe(tier_tbl, use_container_width=True, height=300, hide_index=True)
+        tcsv = tier_tbl.to_csv(index=False).encode("utf-8")
+        st.download_button("⬇️ Download tier list (CSV)", tcsv,
+                           file_name="candidate_tier_list.csv", mime="text/csv")
+
 # ── Export ────────────────────────────────────────────────────────────
 st.markdown('<a id="sec-export"></a>', unsafe_allow_html=True)
-st.markdown("## 8 · Export")
+st.markdown("## 10 · Export")
 csv = fdf.to_csv(index=False).encode("utf-8")
 st.download_button("⬇️ Download full analyzed data (CSV)", csv,
                    file_name="pre_onboarding_mock_sessions_analyzed.csv",
