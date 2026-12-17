@@ -500,6 +500,630 @@ def style_label_pill(lbl):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  CANDIDATE TIER LIST (OLAP-style: incremental rollup, cached in JSON)
+# ═══════════════════════════════════════════════════════════════════════
+
+TIER_CACHE_PATH = os.environ.get("TIER_CACHE_PATH", "candidate_tier_cache.json")
+TIER_DEFS = [  # (tier, min_score_inclusive, color)
+    ("S", 80,  "#ff7f7f"), ("A", 40, "#ffbf7f"), ("B", 0, "#ffdf7f"),
+    ("C", -40, "#ffff7f"), ("D", -101, "#bfff7f"),
+]
+
+# Fullscreen CSS lives in the PARENT document (via st.markdown), so it is
+# guaranteed to apply — the page renders ONLY the tier board, rows sized
+# to exactly 1/5th of the viewport, all fonts bright for dark bg.
+TIER_FS_CSS = """
+<style>
+  [data-testid='stHeader']{display:none!important}
+  [data-testid='stSidebar'],[data-testid='stSidebarCollapsed']{display:none!important}
+  .vz-jumpbar{display:none!important}
+  [data-testid='stMainBlockContainer'],section.main .block-container{
+    padding:0.5rem 1rem!important;max-width:100vw!important}
+  h1,h2,h3,h4,p,span,div,li,button{color:#e9edf5!important}
+  .vz-tier-row{display:flex;height:calc((100vh - 84px)/5);margin-bottom:8px;
+    box-sizing:border-box;overflow:hidden}
+  .vz-tier-letter{flex:0 0 110px;display:flex;align-items:center;justify-content:center;
+    font-weight:800;font-size:3rem;border-radius:8px 0 0 8px;color:#1a1a1a}
+  .vz-tier-slot{flex:1;padding:8px 16px;overflow-y:auto;background:rgba(255,255,255,0.04);
+    border:1px solid rgba(255,255,255,0.10);border-radius:0 8px 8px 0}
+  .vz-chip{display:inline-block;margin:4px;padding:6px 14px;border-radius:8px;
+    background:rgba(255,255,255,0.10);border:1px solid rgba(255,255,255,0.22);
+    font-size:1.15rem;color:#f4f7fc!important}
+  .vz-chip b{color:#ffffff!important}
+  .vz-tier-empty{color:#cbd5e1;font-size:1rem}
+</style>
+"""
+
+
+def tier_of(avg_score):
+    for t, lo, _ in TIER_DEFS:
+        if avg_score >= lo:
+            return t
+    return "D"
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Updating candidate tier cache...")
+def update_tier_cache(feed_df, cand_col):
+    """OLAP-style incremental rollup: only candidates missing from the JSON
+    cache get computed; everything else is served as-is. No model calls —
+    sentiment scores are already computed/cached upstream."""
+    df = feed_df
+    tier_cache = {}
+    try:
+        if os.path.exists(TIER_CACHE_PATH):
+            with open(TIER_CACHE_PATH, "r", encoding="utf-8") as f:
+                tier_cache = json.load(f)
+    except Exception:
+        tier_cache = {}
+
+    known = set(tier_cache.keys())
+    added = 0
+    if cand_col and not df.empty:
+        for cand, g in df.groupby(cand_col):
+            name = str(cand)
+            if name in known:
+                continue  # already in OLAP data — skip
+            scores = pd.to_numeric(g["sentiment_score"], errors="coerce").dropna()
+            if scores.empty:
+                continue
+            avg = round(float(scores.mean()), 1)
+            tier_cache[name] = {
+                "avg_sentiment": avg,
+                "sessions": int(len(scores)),
+                "label": sentiment_label(avg),
+                "tier": tier_of(avg),
+            }
+            added += 1
+        try:
+            tmp = TIER_CACHE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(tier_cache, f, ensure_ascii=False)
+            os.replace(tmp, TIER_CACHE_PATH)
+        except Exception:
+            pass
+    return tier_cache, added
+
+
+def render_tier_section(sdf, cand_col, fullscreen=False):
+    """Render the tier board. fullscreen=True -> the WHOLE page is the board
+    (bright fonts, rows exactly filling the monitor)."""
+    if fullscreen:
+        st.markdown(TIER_FS_CSS, unsafe_allow_html=True)
+        # best-effort: hide browser chrome too (needs a gesture; F11 always works)
+        components_html(
+            "<script>try{var D=window.parent.document;"
+            "var el=D.documentElement;"
+            "var fn=el.requestFullscreen||el.webkitRequestFullscreen;"
+            "if(fn&&!D.fullscreenElement){var r=fn.call(el);"
+            "if(r&&r.catch)r.catch(function(){})}}catch(e){}</script>",
+            height=0)
+        ec1, ec2 = st.columns([5, 1])
+        with ec2:
+            if st.button("✖ Exit Fullscreen", use_container_width=True):
+                st.session_state.tier_fs = False
+                st.rerun()
+    else:
+        st.markdown('<a id="sec-tier"></a>', unsafe_allow_html=True)
+        st.markdown("## 9 · Candidate Tier List")
+        st.markdown(
+            "<p style='color:#cbd5e1;font-size:0.92rem;margin:0'>"
+            "S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 · C ≥ −40 · D < −40). "
+            "Built OLAP-style: each candidate is scored once and stored in "
+            "<code>candidate_tier_cache.json</code> — returning candidates are never "
+            "re-analyzed, only new ones get added.</p>",
+            unsafe_allow_html=True)
+        b1, b2 = st.columns([5, 1])
+        with b2:
+            if st.button("⛶ Monitor Fullscreen", use_container_width=True):
+                st.session_state.tier_fs = True
+                st.rerun()
+
+    if sdf is None or sdf.empty or not cand_col:
+        st.info("Tier list needs analysed feedback — none in this selection.")
+        return
+
+    tier_cache, tier_added = update_tier_cache(
+        sdf[[cand_col, "sentiment_score"]].copy(), cand_col)
+    if tier_added and not fullscreen:
+        st.caption(f"🆕 {tier_added} new candidate(s) added to the tier cache this run.")
+
+    buckets = {t: [] for t, _, _ in TIER_DEFS}
+    for name, info in tier_cache.items():
+        buckets.setdefault(info.get("tier", "D"), []).append(
+            (name, info.get("avg_sentiment", 0)))
+
+    tier_style = (
+        "<style>"
+        ".vz-tier-row{display:flex;margin-bottom:6px}"
+        ".vz-tier-letter{flex:0 0 64px;display:flex;align-items:center;justify-content:center;"
+        "font-weight:800;font-size:1.6rem;border-radius:8px 0 0 8px;color:#1a1a1a}"
+        ".vz-tier-slot{flex:1;min-height:56px;padding:6px 10px;overflow-y:auto;"
+        "background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);"
+        "border-radius:0 8px 8px 0}"
+        ".vz-chip{display:inline-block;margin:3px;padding:4px 10px;border-radius:8px;"
+        "background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);"
+        "font-size:0.85rem;color:#f0f3fa}"
+        "</style>"
+    )
+    rows_html = ""
+    for t, _, color in TIER_DEFS:
+        members = sorted(buckets.get(t, []), key=lambda x: -x[1])
+        chips = "".join(
+            f"<span class='vz-chip' title='score {s:+.0f}'>"
+            f"{name}&nbsp;<b style='opacity:0.7;color:#ffffff'>{s:+.0f}</b></span>"
+            for name, s in members)
+        slot_html = chips if chips else \
+            "<span class='vz-tier-empty' style='opacity:0.75;color:#cbd5e1;font-size:0.85rem'>— no candidates yet —</span>"
+        rows_html += (
+            f"<div class='vz-tier-row'>"
+            f"<div class='vz-tier-letter' style='background:{color}'>{t}</div>"
+            f"<div class='vz-tier-slot'>{slot_html}</div></div>")
+    st.markdown(tier_style + rows_html, unsafe_allow_html=True)
+
+    if fullscreen:
+        return  # presentation mode — board only
+
+    tier_tbl = pd.DataFrame(
+        [{"Candidate": n, "Tier": i.get("tier"), "Avg Sentiment": i.get("avg_sentiment"),
+          "Sessions": i.get("sessions"), "Label": i.get("label")}
+         for n, i in sorted(tier_cache.items(), key=lambda kv: -kv[1].get("avg_sentiment", -999))])
+    if not tier_tbl.empty:
+        st.dataframe(tier_tbl, use_container_width=True, height=300, hide_index=True)
+        tcsv = tier_tbl.to_csv(index=False).encode("utf-8")
+        st.download_button("⬇️ Download tier list (CSV)", tcsv,
+                           file_name="candidate_tier_list.csv", mime="text/csv")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  APP
+# ═══════════════════════════════════════════════════════════════════════
+
+st.markdown(
+    f"""
+    <div style='padding:0.2rem 0 0.4rem 0'>
+      <h2 style='margin:0'>🚀 Pre-Onboarding Mock Session — Analytics</h2>
+      <p style='color:gray;margin:0.2rem 0 0 0'>
+        Dedicated deep-dive for support type <b>“{SUPPORT_TARGET}”</b> ·
+        case-insensitive matching · sentiment via DistilBERT + x/10 rating blend
+      </p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+target_df = get_target_df()
+
+if target_df.empty:
+    st.warning("No rows found for support type “" + SUPPORT_TARGET + "”. "
+               "Check the exact name in the source system — matching is case/format "
+               "insensitive, so this likely means the type genuinely has no rows.")
+    st.stop()
+
+warn = target_df.attrs.get("api_warning")
+if warn:
+    st.warning(warn)
+
+# ── Sidebar ───────────────────────────────────────────────────────────
+with st.sidebar:
+    st.header("Filters")
+    if "date" in target_df.columns and target_df["date"].notna().any():
+        dmin = target_df["date"].min().date()
+        dmax = target_df["date"].max().date()
+        drange = st.date_input("Date range", value=(dmin, dmax),
+                               min_value=dmin, max_value=dmax)
+        if isinstance(drange, tuple) and len(drange) == 2:
+            d_from, d_to = pd.Timestamp(drange[0]), pd.Timestamp(drange[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        else:
+            d_from, d_to = pd.Timestamp(dmin), pd.Timestamp(dmax) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    else:
+        d_from, d_to = None, None
+
+    statuses = st.multiselect("Task status", list(STATUS_FILTER.keys()),
+                              default=list(STATUS_FILTER.keys()))
+    st.caption("ℹ️ Rescheduled sessions are excluded from this dashboard.")
+
+    engine = load_sentiment_engine()
+    engine_badge = {"bert": "🤖 DistilBERT (SST-2)", "vader": "📦 VADER fallback",
+                    "none": "⚠️ none available"}[engine["kind"]]
+    st.caption("Sentiment engine: " + engine_badge)
+
+# apply filters
+fdf = target_df.copy()
+if d_from is not None and "date" in fdf.columns:
+    fdf = fdf[(fdf["date"] >= d_from) & (fdf["date"] <= d_to)]
+if statuses:
+    keep = {STATUS_FILTER[s] for s in statuses}
+    fdf = fdf[fdf["task_status"].isin(keep)]
+
+# exclude rescheduled sessions entirely (per product decision)
+_rescheduled_ct = int((fdf["task_status"] == "rescheduled").sum())
+fdf = fdf[fdf["task_status"] != "rescheduled"].copy()
+
+FEEDBACK_COL = pick_col(fdf, ["feedback", "Feedback", "feedback_text", "case_feedback",
+                              "expert_feedback", "comments", "remark", "remarks"])
+CAND_COL = pick_col(fdf, ["candidate_name", "case_candidate_name", "candidate_first_name", "candidate"])
+EXPERT_COL = pick_col(fdf, ["expert_name", "expert_first_name", "expert"])
+TECH_COL = pick_col(fdf, ["candidate_technology", "technology", "tech_canon"])
+
+fdf = analyze_sentiment(fdf, FEEDBACK_COL)
+
+# ── Login gate — everything below runs only when authenticated ────────
+if not _check_session():
+    login()
+    st.stop()
+
+# ── Jump bar — buttons that scroll straight to each insight ──────────
+st.markdown(
+    """
+    <style>
+      .vz-jumpbar { position: -webkit-sticky; position: sticky; top: 3.2rem; z-index: 1000;
+        display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border-radius: 12px;
+        background: rgba(20, 22, 29, 0.92); border: 1px solid rgba(255, 255, 255, 0.12);
+        margin: 0.4rem 0 1rem 0; }
+      .vz-jumpbar a { text-decoration: none; font-size: 0.82rem; padding: 4px 12px;
+        border-radius: 999px; background: rgba(255, 255, 255, 0.07); color: #e7eaf3;
+        border: 1px solid rgba(255, 255, 255, 0.14); white-space: nowrap; }
+      .vz-jumpbar a:hover { background: rgba(255, 255, 255, 0.18); }
+    </style>
+    <div class="vz-jumpbar">
+      <a href="#sec-totals">1 · Totals</a>
+      <a href="#sec-counts">2 · Counts</a>
+      <a href="#sec-sentiment">3 · Sentiment</a>
+      <a href="#sec-rankings">4 · Rankings</a>
+      <a href="#sec-feedback">💬 All Feedback</a>
+      <a href="#sec-completed">5 · Completed</a>
+      <a href="#sec-pending">6 · Pending</a>
+      <a href="#sec-cancelled">7 · Cancelled</a>
+      <a href="#sec-insights">8 · Insights</a>
+      <a href="#sec-tier">🏆 Candidate Tier</a>
+      <a href="#sec-export">10 · Export</a>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ── Section 1: headline KPIs ──────────────────────────────────────────
+st.markdown('<a id="sec-totals"></a>', unsafe_allow_html=True)
+st.markdown("## 1 · Totals")
+k = st.columns(6)
+total = len(fdf)
+completed = fdf[fdf["task_status"] == "completed"]
+comp_rate = (len(completed) / total * 100) if total else 0
+avg_sent = fdf["sentiment_score"].dropna().mean()
+rated = fdf["rating_out_of_10"].dropna()
+
+k[0].metric("Total Sessions", f"{total:,}")
+k[1].metric("Completed", f"{len(completed):,}", delta=f"{comp_rate:.0f}% rate",
+            delta_color="off")
+k[2].metric("Cancelled", int((fdf["task_status"] == "cancelled").sum()))
+k[3].metric("Pending", int((fdf["task_status"] == "pending").sum()))
+k[4].metric("Feedbacks Analysed", f"{len(fdf['sentiment_score'].dropna()):,}")
+k[5].metric("Avg Sentiment", f"{avg_sent:+.1f}" if pd.notna(avg_sent) else "—",
+            delta="DistilBERT + /10 blend" if engine["kind"] == "bert" else
+                  ("VADER + /10 blend" if engine["kind"] == "vader" else ""),
+            delta_color="off")
+
+st.caption(f"📝 {len(fdf['sentiment_score'].dropna()):,} feedbacks analysed · "
+           f"⭐ {len(rated):,} carry an explicit x/10 rating"
+           + (f" · avg rating {rated.mean():.1f}/10" if len(rated) else ""))
+
+# ── Section 2: month-wise & date-wise counts ──────────────────────────
+st.markdown('<a id="sec-counts"></a>', unsafe_allow_html=True)
+st.markdown("## 2 · Session counts — month-wise & date-wise")
+
+if "date" not in fdf.columns or fdf["date"].notna().sum() == 0:
+    st.info("No `date` values available for this support type.")
+else:
+    tw = fdf.copy()
+    tw["month"] = month_key(tw["date"])
+    monthly = (tw.groupby(["month", "task_status"]).size().unstack(fill_value=0)
+               .reindex(columns=TASK_ORDER, fill_value=0))
+    monthly["Total"] = monthly.sum(axis=1)
+
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        fig = go.Figure()
+        for s in TASK_ORDER:
+            if s in monthly.columns:
+                fig.add_bar(name=TASK_LABEL[s], x=monthly.index, y=monthly[s],
+                            marker_color=TASK_CLR[s])
+        fig.add_scatter(name="Total", x=monthly.index, y=monthly["Total"],
+                        mode="lines+markers+text", text=monthly["Total"],
+                        textposition="top center", line=dict(color="#5b6ee1", width=2))
+        fig.update_layout(barmode="stack", template="plotly_white", height=380,
+                          title="Sessions per month (stacked by status)",
+                          legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(fig, use_container_width=True)
+    with c2:
+        disp = monthly.reset_index()
+        disp.columns = ["Month"] + [TASK_LABEL.get(c, c) for c in monthly.columns[:-1]] + ["Total"]
+        st.dataframe(disp, use_container_width=True, height=380, hide_index=True)
+
+    # date-wise (daily)
+    daily = fdf.groupby(fdf["date"].dt.date).size().reset_index(name="Sessions")
+    daily.columns = ["Date", "Sessions"]
+    daily_c = completed.groupby(completed["date"].dt.date).size().reset_index(name="Completed")
+    daily_c.columns = ["Date", "Completed"]   # groupby key comes back as lowercase 'date'
+    daily = daily.merge(daily_c, on="Date", how="left").fillna(0)
+    daily["Completed"] = daily["Completed"].astype(int)
+    c3, c4 = st.columns([3, 2])
+    with c3:
+        fig2 = go.Figure()
+        fig2.add_bar(name="All sessions", x=daily["Date"], y=daily["Sessions"],
+                     marker_color="#8896e3")
+        fig2.add_bar(name="Completed", x=daily["Date"], y=daily["Completed"],
+                     marker_color=TASK_CLR["completed"])
+        fig2.update_layout(barmode="overlay", template="plotly_white", height=360,
+                           title="Sessions per day (all vs completed)")
+        st.plotly_chart(fig2, use_container_width=True)
+    with c4:
+        recent = daily.sort_values("Date", ascending=False).head(15)
+        st.markdown("**Last 15 active days**")
+        st.dataframe(recent, use_container_width=True, height=300, hide_index=True)
+
+# ── Section 3: sentiment analysis ─────────────────────────────────────
+st.markdown('<a id="sec-sentiment"></a>', unsafe_allow_html=True)
+st.markdown("## 3 · Feedback sentiment (completed sessions)")
+
+sdf = fdf.copy()
+sdf["sentiment_score"] = pd.to_numeric(sdf["sentiment_score"], errors="coerce")
+sdf = sdf[sdf["sentiment_score"].notna()].copy()
+
+# ── Monitor-fullscreen mode: the page becomes ONLY the tier board ─────
+if st.session_state.get("tier_fs", False):
+    render_tier_section(sdf, CAND_COL, fullscreen=True)
+    st.stop()
+if sdf.empty:
+    st.info("No feedback available for sentiment analysis in this selection.")
+else:
+    pos = int((sdf["sentiment_score"] >= POS_THRESHOLD).sum())
+    neu = int(((sdf["sentiment_score"] > NEG_THRESHOLD) &
+               (sdf["sentiment_score"] < POS_THRESHOLD)).sum())
+    neg = int((sdf["sentiment_score"] <= NEG_THRESHOLD).sum())
+
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Avg Sentiment Score", f"{sdf['sentiment_score'].mean():+.1f}")
+    s2.metric("Positive (≥ +20)", pos)
+    s3.metric("Neutral (−20..+20)", neu)
+    s4.metric("Negative (≤ −20)", neg)
+
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        fig = go.Figure(go.Pie(labels=["Positive", "Neutral", "Negative"],
+                               values=[pos, neu, neg], hole=0.55,
+                               marker=dict(colors=[SENT_CLR[l] for l in
+                                                   ["Positive", "Neutral", "Negative"]])))
+        fig.update_layout(title="Sentiment split", template="plotly_white", height=300)
+        st.plotly_chart(fig, use_container_width=True)
+    with e2:
+        fig = px.histogram(sdf, x="sentiment_score", nbins=20,
+                           title="Score distribution (−100..+100)")
+        fig.update_layout(template="plotly_white", height=300)
+        st.plotly_chart(fig, use_container_width=True)
+    with e3:
+        tr = (sdf.assign(month=month_key(sdf["date"]))
+                .groupby("month")["sentiment_score"].mean().reset_index())
+        fig = go.Figure(go.Scatter(x=tr["month"], y=tr["sentiment_score"],
+                                   mode="lines+markers", line=dict(color="#5b6ee1")))
+        fig.add_hline(y=POS_THRESHOLD, line_dash="dot", line_color=SENT_CLR["Positive"])
+        fig.add_hline(y=NEG_THRESHOLD, line_dash="dot", line_color=SENT_CLR["Negative"])
+        fig.update_layout(title="Avg sentiment by month", template="plotly_white",
+                          height=300, yaxis_range=[-105, 105])
+        st.plotly_chart(fig, use_container_width=True)
+
+    # rating vs model-score consistency — flags feedback whose words and
+    # number disagree (e.g. "great session… 5/10")
+    both = sdf[sdf["rating_out_of_10"].notna()].copy()
+    if not both.empty:
+        st.markdown("**⭐ Explicit x/10 ratings found in feedback** — these are blended "
+                    "50/50 with the model tone score.")
+        rb = both.groupby("rating_out_of_10").agg(
+            Sessions=("sentiment_score", "size"),
+            Avg_Sentiment=("sentiment_score", "mean")).reset_index()
+        rb.columns = ["Rating (/10)", "Sessions", "Avg Blended Sentiment"]
+        rb["Avg Blended Sentiment"] = rb["Avg Blended Sentiment"].round(1)
+        st.bar_chart(rb.set_index("Rating (/10)")["Sessions"], height=220)
+
+# ── Section 4: rankings ───────────────────────────────────────────────
+st.markdown('<a id="sec-rankings"></a>', unsafe_allow_html=True)
+st.markdown("## 4 · Rankings by sentiment score")
+
+if sdf.empty:
+    st.info("Rankings need analysed feedback — none in this selection.")
+else:
+    r1, r2 = st.columns(2)
+    if EXPERT_COL:
+        with r1:
+            st.markdown("#### 👩‍🏫 Expert ranking")
+            er = (sdf.groupby(EXPERT_COL)
+                    .agg(Sessions=("sentiment_score", "size"),
+                         Avg_Sentiment=("sentiment_score", "mean"),
+                         Positive=("sentiment_label", lambda s: (s == "Positive").sum()),
+                         Negative=("sentiment_label", lambda s: (s == "Negative").sum()))
+                    .sort_values(["Avg_Sentiment", "Sessions"], ascending=False)
+                    .reset_index())
+            er.columns = ["Expert", "Feedbacks", "Avg Sentiment", "Positive", "Negative"]
+            er["Avg Sentiment"] = er["Avg Sentiment"].round(1)
+            st.dataframe(er, use_container_width=True, hide_index=True)
+    if CAND_COL:
+        with r2:
+            st.markdown("#### 🏆 Top candidates (best feedback)")
+            cr = (sdf.groupby(CAND_COL)
+                    .agg(Feedbacks=("sentiment_score", "size"),
+                         Avg_Sentiment=("sentiment_score", "mean"))
+                    .query("Feedbacks >= 1")
+                    .sort_values(["Avg_Sentiment", "Feedbacks"], ascending=False)
+                    .head(10).reset_index())
+            cr.columns = ["Candidate", "Feedbacks", "Avg Sentiment"]
+            cr["Avg Sentiment"] = cr["Avg Sentiment"].round(1)
+            st.dataframe(cr, use_container_width=True, hide_index=True)
+
+    # ── Scrollable feed of ALL candidate feedbacks, latest on top ──
+    st.markdown('<a id="sec-feedback"></a>', unsafe_allow_html=True)
+    st.markdown("#### 💬 All candidate feedback — scrollable, latest on top")
+    order = st.radio("Sort by", ["Date (newest first)",
+                                 "Sentiment score (high → low)",
+                                 "Sentiment score (low → high)"],
+                     horizontal=True)
+    feed = sdf.copy()
+    feed["_dt"] = feed["date"] if "date" in feed.columns else pd.NaT
+    if order.startswith("Date"):
+        feed = feed.sort_values("_dt", ascending=False, na_position="last")
+    elif order.startswith("Sentiment score (high"):
+        feed = feed.sort_values(["sentiment_score"], ascending=False)
+    else:
+        feed = feed.sort_values(["sentiment_score"], ascending=True)
+
+    feed_search = st.text_input("🔍 Filter by candidate / feedback keyword",
+                                placeholder="e.g. python, communication…")
+    if feed_search:
+        m = feed.astype(str).apply(
+            lambda row: row.str.contains(feed_search, case=False, regex=False).any(), axis=1)
+        feed = feed[m]
+
+    # automatic pagination — stays usable as completed sessions grow
+    PER_PAGE = 25
+    total_feed = len(feed)
+    feed_pages = max(1, -(-total_feed // PER_PAGE))
+    if "feed_page" not in st.session_state:
+        st.session_state.feed_page = 1
+    feed_page = min(st.session_state.feed_page, feed_pages)
+
+    f_prev, f_mid, f_next = st.columns([1, 2, 1])
+    with f_prev:
+        if st.button("⬅️ Prev", disabled=feed_page <= 1, use_container_width=True):
+            st.session_state.feed_page -= 1
+    with f_mid:
+        st.markdown(f"<p style='text-align:center;margin:0.45rem 0'>"
+                    f"Page <b>{feed_page}</b> / {feed_pages} · {total_feed} feedbacks</p>",
+                    unsafe_allow_html=True)
+    with f_next:
+        if st.button("Next ➡️", disabled=feed_page >= feed_pages, use_container_width=True):
+            st.session_state.feed_page += 1
+
+    chunk = feed.iloc[(feed_page - 1) * PER_PAGE: feed_page * PER_PAGE]
+    with st.container(height=620, border=True):
+        for _, r in chunk.iterrows():
+            who = str(r.get(CAND_COL, "—")) if CAND_COL else "—"
+            exp = str(r.get(EXPERT_COL, "")) if EXPERT_COL else ""
+            dt = r["_dt"].strftime("%d %b %Y") if pd.notna(r.get("_dt")) else "—"
+            score = r["sentiment_score"]
+            rating = (f" · ⭐ {r['rating_out_of_10']:.0f}/10"
+                      if pd.notna(r.get("rating_out_of_10")) else "")
+            fb_text = str(r.get(FEEDBACK_COL, "")) if FEEDBACK_COL else ""
+            st.markdown(
+                f"**{who}** · {dt} · Expert: {exp or '—'} · "
+                f"score `{score:+.0f}` {style_label_pill(r['sentiment_label'])}{rating}"
+            )
+            st.caption((fb_text[:400] + "…") if len(fb_text) > 400
+                       else (fb_text or "_No feedback text recorded._"))
+            st.divider()
+
+# ── Section 5: status listings — completed & pending ──────────────────
+st.markdown('<a id="sec-completed"></a>', unsafe_allow_html=True)
+st.markdown("## 5 · Completed sessions — overview table")
+
+comp = fdf[fdf["task_status"] == "completed"].copy()
+if comp.empty:
+    st.info("No completed sessions in this selection.")
+else:
+    list_cols = [c for c in [CAND_COL, EXPERT_COL, TECH_COL, "date",
+                             "sentiment_score", "sentiment_label",
+                             "rating_out_of_10"] if c and c in comp.columns]
+    table = comp[list_cols].sort_values("date", ascending=False) if "date" in comp.columns \
+        else comp[list_cols]
+    table = table.rename(columns={c: c.replace("_", " ").title() for c in table.columns})
+    st.dataframe(table, use_container_width=True, height=420, hide_index=True)
+    st.caption(f"{len(comp)} completed sessions — scroll the table for all rows; "
+               f"individual feedbacks are in 💬 All candidate feedback above.")
+
+# ── Pending sessions — who is still waiting ───────────────────────────
+st.markdown('<a id="sec-pending"></a>', unsafe_allow_html=True)
+st.markdown("## 6 · Pending sessions — awaiting scheduling / completion")
+
+pend = fdf[fdf["task_status"] == "pending"].copy()
+if pend.empty:
+    st.success("No pending sessions in this selection 🎉")
+else:
+    p_list_cols = [c for c in [CAND_COL, EXPERT_COL, TECH_COL, "date"] if c and c in pend.columns]
+    ptable = pend[p_list_cols]
+    if "date" in ptable.columns:
+        ptable = ptable.sort_values("date", ascending=False)
+        ptable["_days_waiting"] = (pd.Timestamp.now().normalize() -
+                                   ptable["date"].dt.normalize()).dt.days
+    ptable = ptable.rename(columns={c: c.replace("_", " ").title()
+                                    for c in ptable.columns})
+    st.dataframe(ptable, use_container_width=True, height=360, hide_index=True)
+    if "_days_waiting" in ptable.columns:
+        oldest = ptable["Days Waiting"].max()
+        overdue = int((ptable["Days Waiting"] >= 7).sum())
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Pending Sessions", len(ptable))
+        p2.metric("Oldest Waiting", f"{int(oldest)} days" if pd.notna(oldest) else "—")
+        p3.metric("Waiting ≥ 7 Days", overdue)
+        st.caption("Older pending sessions bubble up by date — chase the ≥ 7 days ones first.")
+
+# ── Cancelled sessions — for the record ───────────────────────────────
+st.markdown('<a id="sec-cancelled"></a>', unsafe_allow_html=True)
+st.markdown("## 7 · Cancelled sessions")
+
+canc = fdf[fdf["task_status"] == "cancelled"].copy()
+if canc.empty:
+    st.success("No cancelled sessions in this selection 🎉")
+else:
+    c_list_cols = [c for c in [CAND_COL, EXPERT_COL, TECH_COL, "date"] if c and c in canc.columns]
+    ctable = canc[c_list_cols]
+    if "date" in ctable.columns:
+        ctable = ctable.sort_values("date", ascending=False)
+    ctable = ctable.rename(columns={c: c.replace("_", " ").title() for c in ctable.columns})
+    st.dataframe(ctable, use_container_width=True, height=300, hide_index=True)
+    st.caption(f"{len(ctable)} cancelled sessions in this selection.")
+
+# ── Section 6: extra insights ─────────────────────────────────────────
+st.markdown('<a id="sec-insights"></a>', unsafe_allow_html=True)
+st.markdown("## 8 · Additional insights")
+
+i1, i2, i3 = st.columns(3)
+
+with i1:
+    st.markdown("#### 📅 Weekday pattern")
+    if "date" in fdf.columns and fdf["date"].notna().any():
+        wd = fdf.assign(dow=fdf["date"].dt.day_name())
+        order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        cnt = wd["dow"].value_counts().reindex(order, fill_value=0)
+        fig = go.Figure(go.Bar(x=cnt.index, y=cnt.values, marker_color="#8896e3"))
+        fig.update_layout(template="plotly_white", height=280, margin=dict(t=10))
+        st.plotly_chart(fig, use_container_width=True)
+
+with i2:
+    st.markdown("#### 📈 Month-over-month growth")
+    if "date" in fdf.columns and fdf["date"].notna().any():
+        mcnt = month_key(fdf["date"]).value_counts().sort_index()
+        growth = mcnt.pct_change() * 100
+        last_m, last_g = mcnt.index[-1], growth.iloc[-1]
+        if pd.notna(last_g):
+            st.metric(f"Sessions in {last_m}", f"{mcnt.iloc[-1]:,}",
+                      delta=f"{last_g:+.0f}% vs prev month",
+                      delta_color="normal" if last_g >= 0 else "inverse")
+        st.bar_chart(mcnt, height=220)
+
+with i3:
+    st.markdown("#### 🚩 What drags sentiment down")
+    neg_texts = sdf.loc[sdf["sentiment_score"] <= NEG_THRESHOLD, FEEDBACK_COL] \
+        if FEEDBACK_COL and not sdf.empty else pd.Series(dtype=str)
+    kw = negative_keywords(neg_texts.tolist()) if len(neg_texts) else []
+    if kw:
+        kw_df = pd.DataFrame(kw, columns=["Word", "Mentions"]).set_index("Word")
+        st.bar_chart(kw_df["Mentions"], height=220)
+        st.caption("Most frequent words in negative feedback — fix these first.")
+    else:
+        st.success("No negative feedback in this selection 🎉")
+
+# ── Normal (inline) tier section — same renderer as fullscreen mode ──
+render_tier_section(sdf, CAND_COL, fullscreen=False)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  APP
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -939,196 +1563,7 @@ with i3:
     else:
         st.success("No negative feedback in this selection 🎉")
 
-# ── Candidate Tier List (OLAP-style: incremental, cached in JSON) ─────
-TIER_CACHE_PATH = os.environ.get("TIER_CACHE_PATH", "candidate_tier_cache.json")
-TIER_DEFS = [  # (tier, min_score_inclusive, color)
-    ("S", 80,  "#ff7f7f"), ("A", 40, "#ffbf7f"), ("B", 0, "#ffdf7f"),
-    ("C", -40, "#ffff7f"), ("D", -101, "#bfff7f"),
-]
 
-
-def tier_of(avg_score):
-    for t, lo, _ in TIER_DEFS:
-        if avg_score >= lo:
-            return t
-    return "D"
-
-
-@st.cache_data(ttl=CACHE_TTL, show_spinner="Updating candidate tier cache...")
-def update_tier_cache(feed_df, cand_col):
-    """OLAP-style incremental rollup: only candidates missing from the JSON
-    cache get computed; everything else is served as-is. No model calls —
-    sentiment scores are already computed/cached upstream."""
-    df = feed_df
-    tier_cache = {}
-    try:
-        if os.path.exists(TIER_CACHE_PATH):
-            with open(TIER_CACHE_PATH, "r", encoding="utf-8") as f:
-                tier_cache = json.load(f)
-    except Exception:
-        tier_cache = {}
-
-    known = set(tier_cache.keys())
-    added = 0
-    if cand_col and not df.empty:
-        for cand, g in df.groupby(cand_col):
-            name = str(cand)
-            if name in known:
-                continue  # already in OLAP data — skip
-            scores = pd.to_numeric(g["sentiment_score"], errors="coerce").dropna()
-            if scores.empty:
-                continue
-            avg = round(float(scores.mean()), 1)
-            tier_cache[name] = {
-                "avg_sentiment": avg,
-                "sessions": int(len(scores)),
-                "label": sentiment_label(avg),
-                "tier": tier_of(avg),
-            }
-            added += 1
-        try:
-            tmp = TIER_CACHE_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(tier_cache, f, ensure_ascii=False)
-            os.replace(tmp, TIER_CACHE_PATH)
-        except Exception:
-            pass
-    return tier_cache, added
-
-
-st.markdown('<a id="sec-tier"></a>', unsafe_allow_html=True)
-st.markdown("## 9 · Candidate Tier List")
-st.markdown(
-    "<p class='vz-tier-caption' style='color:#cbd5e1;font-size:0.92rem;margin:0'>"
-    "S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 · C ≥ −40 · D < −40). "
-    "Built OLAP-style: each candidate is scored once and stored in "
-    "<code>candidate_tier_cache.json</code> — returning candidates are never re-analyzed, "
-    "only new ones get added.</p>",
-    unsafe_allow_html=True)
-
-if sdf.empty or not CAND_COL:
-    st.info("Tier list needs analysed feedback — none in this selection.")
-else:
-    # ── Monitor fullscreen controls (browser Fullscreen API) ──
-    components_html(
-        """
-        <div style="display:flex;gap:8px;justify-content:flex-end">
-          <button onclick="vzFsEnter()" style="cursor:pointer;padding:7px 18px;border-radius:8px;
-            border:1px solid #8fb3ff;background:#2f6fed;color:#ffffff;font-weight:600;
-            font-size:0.9rem">⛶ Monitor Fullscreen</button>
-          <button onclick="vzFsExit()" style="cursor:pointer;padding:7px 18px;border-radius:8px;
-            border:1px solid rgba(255,255,255,0.35);background:rgba(255,255,255,0.14);
-            color:#f4f7fc;font-weight:600;font-size:0.9rem">✖ Exit Fullscreen</button>
-        </div>
-        <script>
-        (function () {
-          var P, D;
-          try { P = window.parent.document; } catch (e) { P = document; }
-          D = P.documentElement || document.documentElement;
-
-          function fsCss() {
-            return [
-              "[data-testid='stHeader']{display:none!important}",
-              "[data-testid='stSidebar']{display:none!important}",
-              "[data-testid='stSidebarCollapsed']{display:none!important}",
-              ".vz-jumpbar{display:none!important}",
-              "[data-testid='stMainBlockContainer']{padding:0.6rem 1.25rem!important;max-width:100%!important}",
-              "section.main .block-container{padding:0.6rem 1.25rem!important;max-width:100%!important}",
-              "section[data-testid='stMain'] > div{height:100vh!important;overflow:hidden!important}",
-              "h1,h2,h3,h4,p,span,div,li{color:#e9edf5!important}",
-              ".vz-tier-caption{display:none!important}",
-              ".vz-tier-row{height:calc((100vh - 96px)/5);margin-bottom:8px;box-sizing:border-box;overflow:hidden}",
-              ".vz-tier-letter{flex:0 0 110px;font-size:3rem!important}",
-              ".vz-tier-slot{min-height:0!important;height:100%;padding:8px 16px!important;overflow-y:auto}",
-              ".vz-chip{font-size:1.25rem!important;padding:8px 16px!important;margin:5px;color:#f4f7fc!important}",
-              ".vz-chip b{color:#ffffff!important}",
-              ".vz-tier-empty{color:rgba(233,237,245,0.75)!important;font-size:1rem!important}"
-            ].join('\\n');
-          }
-          function addFsStyle() {
-            var s = P.getElementById('vz-fs-style');
-            if (!s) { s = P.createElement('style'); s.id = 'vz-fs-style'; P.head.appendChild(s); }
-            s.textContent = fsCss();
-            P.body.classList.add('vz-monitor-fs');
-          }
-          function enter() {
-            try {
-              var fn = D.requestFullscreen || D.webkitRequestFullscreen || D.msRequestFullscreen;
-              if (fn) { var r = fn.call(D); if (r && r.catch) r.catch(function () {}); }
-            } catch (e) {}
-            try { addFsStyle(); } catch (e) {}
-            try {
-              var t = P.getElementById('sec-tier');
-              if (t && t.scrollIntoView) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            } catch (e) {}
-          }
-          function exit() {
-            try {
-              var fn = P.exitFullscreen || P.webkitExitFullscreen;
-              if (fn && P.fullscreenElement) fn.call(P);
-            } catch (e) {}
-            try {
-              P.body.classList.remove('vz-monitor-fs');
-              var s = P.getElementById('vz-fs-style');
-              if (s) s.remove();
-            } catch (e) {}
-          }
-          window.vzFsEnter = enter;
-          window.vzFsExit = exit;
-        })();
-        </script>
-        """,
-        height=48,
-    )
-
-    tier_cache, tier_added = update_tier_cache(
-        sdf[[CAND_COL, "sentiment_score"]].copy(), CAND_COL)
-    if tier_added:
-        st.caption(f"🆕 {tier_added} new candidate(s) added to the tier cache this run.")
-
-    buckets = {t: [] for t, _, _ in TIER_DEFS}
-    for name, info in tier_cache.items():
-        buckets.setdefault(info.get("tier", "D"), []).append(
-            (name, info.get("avg_sentiment", 0)))
-
-    tier_style = (
-        "<style>"
-        ".vz-tier-row{display:flex;margin-bottom:6px}"
-        ".vz-tier-letter{flex:0 0 64px;display:flex;align-items:center;justify-content:center;"
-        "font-weight:800;font-size:1.6rem;border-radius:8px 0 0 8px;color:#1a1a1a}"
-        ".vz-tier-slot{flex:1;min-height:56px;padding:6px 10px;overflow-y:auto;"
-        "background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);"
-        "border-radius:0 8px 8px 0}"
-        ".vz-chip{display:inline-block;margin:3px;padding:4px 10px;border-radius:8px;"
-        "background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);font-size:0.85rem}"
-        "</style>"
-    )
-    rows_html = ""
-    empty_slot = "<span style='opacity:0.4;font-size:0.85rem'>— no candidates yet —</span>"
-    for t, _, color in TIER_DEFS:
-        members = sorted(buckets.get(t, []), key=lambda x: -x[1])
-        chips = "".join(
-            f"<span class='vz-chip' title='score {s:+.0f}'>"
-            f"{name}&nbsp;<b style='opacity:0.65'>{s:+.0f}</b></span>"
-            for name, s in members)
-        slot_html = chips if chips else \
-            "<span class='vz-tier-empty' style='opacity:0.75;color:#cbd5e1;font-size:0.85rem'>— no candidates yet —</span>"
-        rows_html += (
-            f"<div class='vz-tier-row'>"
-            f"<div class='vz-tier-letter' style='background:{color}'>{t}</div>"
-            f"<div class='vz-tier-slot'>{slot_html}</div></div>")
-    st.markdown(tier_style + "<div class='vz-tier-board'>" + rows_html + "</div>",
-                unsafe_allow_html=True)
-
-    tier_tbl = pd.DataFrame(
-        [{"Candidate": n, "Tier": i.get("tier"), "Avg Sentiment": i.get("avg_sentiment"),
-          "Sessions": i.get("sessions"), "Label": i.get("label")}
-         for n, i in sorted(tier_cache.items(), key=lambda kv: -kv[1].get("avg_sentiment", -999))])
-    if not tier_tbl.empty:
-        st.dataframe(tier_tbl, use_container_width=True, height=300, hide_index=True)
-        tcsv = tier_tbl.to_csv(index=False).encode("utf-8")
-        st.download_button("⬇️ Download tier list (CSV)", tcsv,
-                           file_name="candidate_tier_list.csv", mime="text/csv")
 
 # ── Export ────────────────────────────────────────────────────────────
 st.markdown('<a id="sec-export"></a>', unsafe_allow_html=True)
