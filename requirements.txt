@@ -1,0 +1,13 @@
+streamlit>=1.35
+pandas>=2.0
+plotly>=5.20
+requests>=2.31
+nltk>=3.8
+
+# ── Sentiment (DistilBERT) ──────────────────────────────────────────
+# torch is a large download (~200 MB CPU wheel on Linux; Streamlit
+# Community Cloud handles it fine). The app auto-falls-back to VADER
+# (pure nltk, already above) if these two are missing, so you can
+# comment them out for a tiny deployment if needed.
+transformers>=4.40
+torch>=2.2

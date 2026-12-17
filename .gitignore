@@ -1,0 +1,13 @@
+# Secrets — never commit these
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Streamlit / OS noise
+.streamlit/secrets.toml
+.DS_Store
+*.log

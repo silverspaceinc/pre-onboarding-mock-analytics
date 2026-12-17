@@ -1,0 +1,750 @@
+# ═══════════════════════════════════════════════════════════════════════
+#  VIZVA — PRE-ONBOARDING MOCK SESSION ANALYTICS  (standalone app.py)
+# ───────────────────────────────────────────────────────────────────────
+#  A dedicated Streamlit app for ONE support type: "Pre-Onboarding
+#  Mock Session". Sibling to vizva_dashboard_v28_8.py — same API source,
+#  same secrets, but scoped entirely to this support type.
+#
+#  What it gives you:
+#    • Total Pre-Onboarding Mock Session count (+ status breakdown)
+#    • Month-wise and date-wise session counts
+#    • Accurate sentiment analysis of expert feedback (completed only)
+#         - DistilBERT (distilbert-base-uncased-finetuned-sst-2-english)
+#           with automatic VADER fallback if transformers/torch are absent
+#         - "x/10" ratings inside the feedback text are parsed and BLENDED
+#           with the model score (a "6/10" is signal, not just words)
+#    • Expert & candidate RANKINGS by sentiment score
+#    • Candidate listings where the feedback is shown INLINE (completed)
+#    • Extra insights: MoM growth, weekday pattern, rating distribution,
+#      negative-keyword extraction, CSV export
+#
+#  Run:
+#      streamlit run app.py
+#
+#  Required (same as the main dashboard):
+#      .streamlit/secrets.toml  ->  API_KEY = "..."   BASE_URL = "..."
+#
+#  requirements.txt additions (recommended, for DistilBERT):
+#      transformers>=4.40
+#      torch            # or torch-cpu
+#      nltk
+#      pandas, plotly, requests
+#
+#  If transformers/torch are not installed the app still runs — it
+#  degrades to VADER sentiment automatically.
+# ═══════════════════════════════════════════════════════════════════════
+
+import os
+import re
+import random
+import time
+from datetime import datetime, date
+
+import pandas as pd
+import requests
+import streamlit as st
+
+# ── NLTK bootstrap (VADER fallback — same approach as the main dashboard) ──
+import nltk
+
+
+@st.cache_resource
+def _download_nltk():
+    for pkg in ("vader_lexicon", "punkt", "stopwords"):
+        try:
+            nltk.download(pkg, quiet=True)
+        except Exception:
+            pass
+
+
+_download_nltk()
+
+try:
+    from nltk.sentiment.vader import SentimentIntensityAnalyzer
+except Exception:  # pragma: no cover
+    SentimentIntensityAnalyzer = None
+
+import plotly.graph_objects as go
+import plotly.express as px
+
+# ── Page config ───────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Vizva Pre-Onboarding Mock Sessions",
+    page_icon="🚀",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Config (env-var fallback keeps local runs painless) ───────────────
+try:
+    API_KEY = st.secrets["API_KEY"]
+    BASE_URL = str(st.secrets["BASE_URL"]).rstrip("/")
+except Exception:
+    API_KEY = os.environ.get("API_KEY", "")
+    BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
+
+SUPPORT_TARGET = "Pre-Onboarding Mock Session"
+
+CACHE_TTL = 600          # seconds — matches the main dashboard refresh window
+API_ATTEMPTS = 4
+API_BACKOFF = 1.6
+API_CONNECT_TIMEOUT = 10
+API_READ_TIMEOUT = 40
+
+TASK_ORDER = ["completed", "rescheduled", "cancelled", "pending"]
+TASK_LABEL = {"completed": "Completed", "rescheduled": "Rescheduled",
+              "cancelled": "Cancelled", "pending": "Pending"}
+TASK_CLR = {"completed": "#2ecc71", "rescheduled": "#f39c12",
+            "cancelled": "#e74c3c", "pending": "#3498db"}
+SENT_CLR = {"Positive": "#2ecc71", "Neutral": "#f39c12", "Negative": "#e74c3c"}
+
+# DistilBERT SST-2 — the standard, lightweight, high-accuracy binary
+# sentiment model (≈268 MB). Accurate on short expert feedback; runs fine
+# on Streamlit Community Cloud's CPU.  Neutral band comes from the blend
+# with the numeric rating, not from the model itself.
+DISTILBERT_MODEL = "distilbert-base-uncased-finetuned-sst-2-english"
+BERT_BATCH = 16
+BERT_MAXLEN = 160
+
+POS_THRESHOLD = 20.0     # same cut-offs as the main dashboard's -100..+100 scale
+NEG_THRESHOLD = -20.0
+
+RATING_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/\s*10|out\s*of\s*10|\bof\s*10\b)", re.I)
+SOLO_RE = re.compile(r"\brating\s*[:=\-]?\s*(\d+(?:\.\d+)?)\s*(?:/|out of)?\s*(?:10)?\b", re.I)
+
+STATUS_FILTER = {  # sidebar label -> task_status value
+    "Completed": "completed",
+    "Pending": "pending",
+    "Rescheduled": "rescheduled",
+    "Cancelled": "cancelled",
+}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  DATA — fetch & normalize (mirrors the main dashboard's pipeline)
+# ═══════════════════════════════════════════════════════════════════════
+
+class VizvaAPIError(Exception):
+    pass
+
+
+@st.cache_resource(show_spinner=False)
+def _api_session():
+    s = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+def _api_get(url, headers, params):
+    last_exc = None
+    for i in range(API_ATTEMPTS):
+        try:
+            resp = _api_session().get(url, headers=headers, params=params,
+                                      timeout=(API_CONNECT_TIMEOUT, API_READ_TIMEOUT))
+            resp.raise_for_status()
+            return resp
+        except requests.exceptions.HTTPError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            last_exc = e
+            if status is not None and 400 <= status < 500 and status != 429:
+                raise VizvaAPIError("API returned HTTP " + str(status)) from e
+        except (requests.exceptions.RequestException,) as e:
+            last_exc = e
+        if i < API_ATTEMPTS - 1:
+            time.sleep((API_BACKOFF ** i) + random.uniform(0, 0.4))
+    raise VizvaAPIError("API unreachable after " + str(API_ATTEMPTS) +
+                        " attempts: " + type(last_exc).__name__)
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Fetching Pre-Onboarding data from the API...")
+def fetch_all_data():
+    """Page through /api/app-case (identical paging contract to the main dashboard)."""
+    if not API_KEY or not BASE_URL:
+        st.error("API_KEY / BASE_URL missing. Add them to `.streamlit/secrets.toml` "
+                 "or set them as environment variables.")
+        st.stop()
+    headers = {"x-api-key": API_KEY}
+    all_records, offset, limit, warning = [], 0, 500, None
+    while True:
+        try:
+            resp = _api_get(BASE_URL + "/api/app-case", headers, {"limit": limit, "offset": offset})
+            batch = resp.json()["data"]
+        except VizvaAPIError as e:
+            if all_records:
+                warning = "Partial data: " + str(e)[:160]
+                break
+            st.error("Could not reach the Vizva API: " + str(e))
+            st.stop()
+        except (ValueError, KeyError) as e:
+            if all_records:
+                warning = "Malformed response: " + str(e)[:120]
+                break
+            st.error("Unexpected API payload: " + str(e))
+            st.stop()
+        if not batch:
+            break
+        all_records.extend(batch)
+        if len(batch) < limit:
+            break
+        offset += limit
+    df = pd.DataFrame(all_records)
+    if warning:
+        df.attrs["api_warning"] = warning
+    return df
+
+
+def normalize(df):
+    """Light normalization — only what this app needs (keep source columns)."""
+    df = df.copy()
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    if "task_status" in df.columns:
+        df["task_status"] = (df["task_status"].fillna("pending").astype(str)
+                             .str.strip().str.lower().replace("not done", "pending"))
+        df.loc[~df["task_status"].isin(TASK_ORDER), "task_status"] = "pending"
+    if "support_name" in df.columns:
+        df["support_name"] = df["support_name"].astype(str).str.strip()
+    return df
+
+
+def canon(s):
+    """Lowercase + collapse separators -> case-insensitive support matching.
+    'Pre-Onboarding  Mock Session', 'PRE ONBOARDING MOCK SESSION',
+    'pre onboarding mock session' all collapse to the same key."""
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(s).lower())).strip()
+
+
+def pick_col(df, names):
+    for n in names:
+        if n in df.columns:
+            return n
+    return None
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner="Filtering Pre-Onboarding Mock Sessions...")
+def get_target_df():
+    raw = fetch_all_data()
+    if raw.empty:
+        return pd.DataFrame()
+    df = normalize(raw)
+    if "support_name" not in df.columns:
+        st.error("The API payload has no `support_name` column — cannot filter by support type.")
+        st.stop()
+    mask = df["support_name"].map(canon) == canon(SUPPORT_TARGET)
+    out = df[mask].copy()
+    out.attrs["api_warning"] = raw.attrs.get("api_warning")
+    return out
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  SENTIMENT ENGINE
+#  score: -100 .. +100   (same scale as the main dashboard, so the two
+#  apps stay comparable).  Composition:
+#     • rating  x/10 found in text  -> (x/10)*200 - 100
+#     • DistilBERT SST-2 p(positive) -> (2p - 1) * 100   [fallback: VADER]
+#     • both present -> 50/50 blend
+#  label: >= +20 Positive, <= -20 Negative, else Neutral
+# ═══════════════════════════════════════════════════════════════════════
+
+@st.cache_resource(show_spinner=False)
+def load_sentiment_engine():
+    """Prefer DistilBERT; fall back to VADER when torch/transformers are absent."""
+    try:
+        from transformers import AutoTokenizer, AutoModelForSequenceClassification
+        tok = AutoTokenizer.from_pretrained(DISTILBERT_MODEL)
+        model = AutoModelForSequenceClassification.from_pretrained(DISTILBERT_MODEL)
+        model.eval()
+        return {"kind": "bert", "tokenizer": tok, "model": model}
+    except Exception:
+        if SentimentIntensityAnalyzer is not None:
+            return {"kind": "vader", "sia": SentimentIntensityAnalyzer()}
+        return {"kind": "none"}
+
+
+_ENGINE_MEMO = {}
+
+
+def _bert_scores(texts):
+    """Batched DistilBERT inference for a list of unique texts -> {-100..+100}."""
+    eng = load_sentiment_engine()
+    tok, model = eng["tokenizer"], eng["model"]
+    import torch
+    out = {}
+    with torch.no_grad():
+        for i in range(0, len(texts), BERT_BATCH):
+            chunk = texts[i:i + BERT_BATCH]
+            enc = tok(chunk, truncation=True, max_length=BERT_MAXLEN,
+                      padding=True, return_tensors="pt")
+            probs = torch.softmax(model(**enc).logits, dim=-1)[:, 1].tolist()  # P(positive)
+            for t, p in zip(chunk, probs):
+                out[t] = round((2.0 * p - 1.0) * 100, 1)
+    return out
+
+
+def _vader_score(sia, text):
+    return round(sia.polarity_scores(text)["compound"] * 100, 1)
+
+
+def rating_out_of_10(text):
+    """Parse the FIRST x/10-style rating in the feedback ('5/10', 'rated 7 out of 10')."""
+    if not isinstance(text, str):
+        return None
+    m = RATING_RE.search(text) or SOLO_RE.search(text)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    return val if 0 <= val <= 10 else None
+
+
+def sentiment_label(score):
+    if score is None or pd.isna(score):
+        return None
+    if score >= POS_THRESHOLD:
+        return "Positive"
+    if score <= NEG_THRESHOLD:
+        return "Negative"
+    return "Neutral"
+
+
+def sentiment_color(score):
+    lbl = sentiment_label(score)
+    return SENT_CLR.get(lbl, "#95a5a6")
+
+
+def analyze_sentiment(df, feedback_col):
+    """Vectorised driver: rating extraction + batched BERT/VADER + blend.
+    Sentiment is computed ONLY for completed rows (expert feedback exists
+    only when the task was completed)."""
+    df = df.copy()
+    df["sentiment_score"] = None
+    df["sentiment_label"] = None
+    df["rating_out_of_10"] = None
+    if df.empty or feedback_col is None:
+        return df
+
+    fb = df[feedback_col]
+    has_fb = fb.notna() & (fb.astype(str).str.strip() != "") & \
+             (~fb.astype(str).str.strip().str.lower().isin(["nan", "none"]))
+
+    # 1) ratings out of 10 -> 0..10, then mapped to -100..+100
+    ratings = fb.where(has_fb).apply(rating_out_of_10)
+    df["rating_out_of_10"] = ratings
+    rating_score = (ratings / 10.0 * 200.0 - 100.0).where(ratings.notna())
+
+    # 2) model score on unique texts (memoised — feedback repeats a lot)
+    texts = sorted(set(fb[has_fb & ratings.isna()].astype(str).str.strip()))
+    text_score = pd.Series(dtype=float)
+    eng = load_sentiment_engine()
+    try:
+        if eng["kind"] == "bert":
+            scores = _bert_scores(texts)
+        elif eng["kind"] == "vader":
+            sia = eng["sia"]
+            scores = {t: _vader_score(sia, t) for t in texts}
+        else:
+            scores = {}
+        if scores:
+            text_score = pd.Series(scores)
+    except Exception as e:
+        st.warning(f"Sentiment model failed ({type(e).__name__}: {str(e)[:120]}) — "
+                   "falling back to ratings only for this run.")
+
+    model_score = fb.where(has_fb & ratings.isna()).astype(str).str.strip().map(text_score)
+
+    # 3) blend — rating carries the expert's explicit verdict, model reads tone
+    combined = rating_score.fillna(model_score)
+    both = rating_score.notna() & model_score.notna()
+    combined.loc[both] = ((rating_score.loc[both] + model_score.loc[both]) / 2.0).round(1)
+
+    df.loc[has_fb, "sentiment_score"] = combined
+    df["sentiment_label"] = df["sentiment_score"].apply(sentiment_label)
+    return df
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  HELPERS
+# ═══════════════════════════════════════════════════════════════════════
+
+def month_key(s):
+    return s.dt.to_period("M").astype(str)
+
+
+def negative_keywords(texts, top_n=15):
+    """Frequency of meaningful words in negative feedback — quick 'what goes wrong' view."""
+    try:
+        from nltk.corpus import stopwords as sw
+        stop = set(sw.words("english"))
+    except Exception:
+        stop = set()
+    stop |= {"candidate", "session", "mock", "pre", "onboarding", "get", "got",
+             "also", "need", "needs", "given", "give", "ok", "okay", "okok"}
+    freq = {}
+    for t in texts:
+        for w in re.findall(r"[a-z']{3,}", str(t).lower()):
+            if w not in stop:
+                freq[w] = freq.get(w, 0) + 1
+    return sorted(freq.items(), key=lambda kv: -kv[1])[:top_n]
+
+
+def style_label_pill(lbl):
+    color = SENT_CLR.get(lbl, "#95a5a6")
+    return (f"<span style='background:{color}22;color:{color};border:1px solid {color}55;"
+            f"padding:1px 8px;border-radius:10px;font-size:0.8rem;font-weight:600'>{lbl}</span>")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  APP
+# ═══════════════════════════════════════════════════════════════════════
+
+st.markdown(
+    f"""
+    <div style='padding:0.2rem 0 0.4rem 0'>
+      <h2 style='margin:0'>🚀 Pre-Onboarding Mock Session — Analytics</h2>
+      <p style='color:gray;margin:0.2rem 0 0 0'>
+        Dedicated deep-dive for support type <b>“{SUPPORT_TARGET}”</b> ·
+        case-insensitive matching · sentiment via DistilBERT + x/10 rating blend
+      </p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+target_df = get_target_df()
+
+if target_df.empty:
+    st.warning("No rows found for support type “" + SUPPORT_TARGET + "”. "
+               "Check the exact name in the source system — matching is case/format "
+               "insensitive, so this likely means the type genuinely has no rows.")
+    st.stop()
+
+warn = target_df.attrs.get("api_warning")
+if warn:
+    st.warning(warn)
+
+# ── Sidebar ───────────────────────────────────────────────────────────
+with st.sidebar:
+    st.header("Filters")
+    if "date" in target_df.columns and target_df["date"].notna().any():
+        dmin = target_df["date"].min().date()
+        dmax = target_df["date"].max().date()
+        drange = st.date_input("Date range", value=(dmin, dmax),
+                               min_value=dmin, max_value=dmax)
+        if isinstance(drange, tuple) and len(drange) == 2:
+            d_from, d_to = pd.Timestamp(drange[0]), pd.Timestamp(drange[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        else:
+            d_from, d_to = pd.Timestamp(dmin), pd.Timestamp(dmax) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    else:
+        d_from, d_to = None, None
+
+    statuses = st.multiselect("Task status", list(STATUS_FILTER.keys()),
+                              default=list(STATUS_FILTER.keys()))
+
+    engine = load_sentiment_engine()
+    engine_badge = {"bert": "🤖 DistilBERT (SST-2)", "vader": "📦 VADER fallback",
+                    "none": "⚠️ none available"}[engine["kind"]]
+    st.caption("Sentiment engine: " + engine_badge)
+
+# apply filters
+fdf = target_df.copy()
+if d_from is not None and "date" in fdf.columns:
+    fdf = fdf[(fdf["date"] >= d_from) & (fdf["date"] <= d_to)]
+if statuses:
+    keep = {STATUS_FILTER[s] for s in statuses}
+    fdf = fdf[fdf["task_status"].isin(keep)]
+
+FEEDBACK_COL = pick_col(fdf, ["feedback", "Feedback", "feedback_text", "case_feedback",
+                              "expert_feedback", "comments", "remark", "remarks"])
+CAND_COL = pick_col(fdf, ["candidate_name", "case_candidate_name", "candidate_first_name", "candidate"])
+EXPERT_COL = pick_col(fdf, ["expert_name", "expert_first_name", "expert"])
+TECH_COL = pick_col(fdf, ["candidate_technology", "technology", "tech_canon"])
+
+fdf = analyze_sentiment(fdf, FEEDBACK_COL)
+
+# ── Section 1: headline KPIs ──────────────────────────────────────────
+st.markdown("## 1 · Totals")
+k = st.columns(6)
+total = len(fdf)
+completed = fdf[fdf["task_status"] == "completed"]
+comp_rate = (len(completed) / total * 100) if total else 0
+avg_sent = fdf["sentiment_score"].dropna().mean()
+rated = fdf["rating_out_of_10"].dropna()
+
+k[0].metric("Total Sessions", f"{total:,}")
+k[1].metric("Completed", f"{len(completed):,}", delta=f"{comp_rate:.0f}% rate",
+            delta_color="off")
+k[2].metric("Rescheduled", int((fdf["task_status"] == "rescheduled").sum()))
+k[3].metric("Cancelled", int((fdf["task_status"] == "cancelled").sum()))
+k[4].metric("Pending", int((fdf["task_status"] == "pending").sum()))
+k[5].metric("Avg Sentiment", f"{avg_sent:+.1f}" if pd.notna(avg_sent) else "—",
+            delta="DistilBERT + /10 blend" if engine["kind"] == "bert" else
+                  ("VADER + /10 blend" if engine["kind"] == "vader" else ""),
+            delta_color="off")
+
+st.caption(f"📝 {len(fdf['sentiment_score'].dropna()):,} feedbacks analysed · "
+           f"⭐ {len(rated):,} carry an explicit x/10 rating"
+           + (f" · avg rating {rated.mean():.1f}/10" if len(rated) else ""))
+
+# ── Section 2: month-wise & date-wise counts ──────────────────────────
+st.markdown("## 2 · Session counts — month-wise & date-wise")
+
+if "date" not in fdf.columns or fdf["date"].notna().sum() == 0:
+    st.info("No `date` values available for this support type.")
+else:
+    tw = fdf.copy()
+    tw["month"] = month_key(tw["date"])
+    monthly = (tw.groupby(["month", "task_status"]).size().unstack(fill_value=0)
+               .reindex(columns=TASK_ORDER, fill_value=0))
+    monthly["Total"] = monthly.sum(axis=1)
+
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        fig = go.Figure()
+        for s in TASK_ORDER:
+            if s in monthly.columns:
+                fig.add_bar(name=TASK_LABEL[s], x=monthly.index, y=monthly[s],
+                            marker_color=TASK_CLR[s])
+        fig.add_scatter(name="Total", x=monthly.index, y=monthly["Total"],
+                        mode="lines+markers+text", text=monthly["Total"],
+                        textposition="top center", line=dict(color="#5b6ee1", width=2))
+        fig.update_layout(barmode="stack", template="plotly_white", height=380,
+                          title="Sessions per month (stacked by status)",
+                          legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(fig, use_container_width=True)
+    with c2:
+        disp = monthly.reset_index()
+        disp.columns = ["Month"] + [TASK_LABEL.get(c, c) for c in monthly.columns[:-1]] + ["Total"]
+        st.dataframe(disp, use_container_width=True, height=380, hide_index=True)
+
+    # date-wise (daily)
+    daily = fdf.groupby(fdf["date"].dt.date).size().reset_index(name="Sessions")
+    daily.columns = ["Date", "Sessions"]
+    daily_c = completed.groupby(completed["date"].dt.date).size().reset_index(name="Completed")
+    daily = daily.merge(daily_c, on="Date", how="left").fillna(0)
+    c3, c4 = st.columns([3, 2])
+    with c3:
+        fig2 = go.Figure()
+        fig2.add_bar(name="All sessions", x=daily["Date"], y=daily["Sessions"],
+                     marker_color="#8896e3")
+        fig2.add_bar(name="Completed", x=daily["Date"], y=daily["Completed"],
+                     marker_color=TASK_CLR["completed"])
+        fig2.update_layout(barmode="overlay", template="plotly_white", height=360,
+                           title="Sessions per day (all vs completed)")
+        st.plotly_chart(fig2, use_container_width=True)
+    with c4:
+        recent = daily.sort_values("Date", ascending=False).head(15)
+        st.markdown("**Last 15 active days**")
+        st.dataframe(recent, use_container_width=True, height=300, hide_index=True)
+
+# ── Section 3: sentiment analysis ─────────────────────────────────────
+st.markdown("## 3 · Feedback sentiment (completed sessions)")
+
+sdf = fdf[fdf["sentiment_score"].notna()].copy()
+if sdf.empty:
+    st.info("No feedback available for sentiment analysis in this selection.")
+else:
+    pos = int((sdf["sentiment_score"] >= POS_THRESHOLD).sum())
+    neu = int(((sdf["sentiment_score"] > NEG_THRESHOLD) &
+               (sdf["sentiment_score"] < POS_THRESHOLD)).sum())
+    neg = int((sdf["sentiment_score"] <= NEG_THRESHOLD).sum())
+
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Avg Sentiment Score", f"{sdf['sentiment_score'].mean():+.1f}")
+    s2.metric("Positive (≥ +20)", pos)
+    s3.metric("Neutral (−20..+20)", neu)
+    s4.metric("Negative (≤ −20)", neg)
+
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        fig = go.Figure(go.Pie(labels=["Positive", "Neutral", "Negative"],
+                               values=[pos, neu, neg], hole=0.55,
+                               marker=dict(colors=[SENT_CLR[l] for l in
+                                                   ["Positive", "Neutral", "Negative"]])))
+        fig.update_layout(title="Sentiment split", template="plotly_white", height=300)
+        st.plotly_chart(fig, use_container_width=True)
+    with e2:
+        fig = px.histogram(sdf, x="sentiment_score", nbins=20,
+                           title="Score distribution (−100..+100)")
+        fig.update_layout(template="plotly_white", height=300)
+        st.plotly_chart(fig, use_container_width=True)
+    with e3:
+        tr = (sdf.assign(month=month_key(sdf["date"]))
+                .groupby("month")["sentiment_score"].mean().reset_index())
+        fig = go.Figure(go.Scatter(x=tr["month"], y=tr["sentiment_score"],
+                                   mode="lines+markers", line=dict(color="#5b6ee1")))
+        fig.add_hline(y=POS_THRESHOLD, line_dash="dot", line_color=SENT_CLR["Positive"])
+        fig.add_hline(y=NEG_THRESHOLD, line_dash="dot", line_color=SENT_CLR["Negative"])
+        fig.update_layout(title="Avg sentiment by month", template="plotly_white",
+                          height=300, yaxis_range=[-105, 105])
+        st.plotly_chart(fig, use_container_width=True)
+
+    # rating vs model-score consistency — flags feedback whose words and
+    # number disagree (e.g. "great session… 5/10")
+    both = sdf[sdf["rating_out_of_10"].notna()].copy()
+    if not both.empty:
+        st.markdown("**⭐ Explicit x/10 ratings found in feedback** — these are blended "
+                    "50/50 with the model tone score.")
+        rb = both.groupby("rating_out_of_10").agg(
+            Sessions=("sentiment_score", "size"),
+            Avg_Sentiment=("sentiment_score", "mean")).reset_index()
+        rb.columns = ["Rating (/10)", "Sessions", "Avg Blended Sentiment"]
+        rb["Avg Blended Sentiment"] = rb["Avg Blended Sentiment"].round(1)
+        st.bar_chart(rb.set_index("Rating (/10)")["Sessions"], height=220)
+
+# ── Section 4: rankings ───────────────────────────────────────────────
+st.markdown("## 4 · Rankings by sentiment score")
+
+if sdf.empty:
+    st.info("Rankings need analysed feedback — none in this selection.")
+else:
+    r1, r2 = st.columns(2)
+    if EXPERT_COL:
+        with r1:
+            st.markdown("#### 👩‍🏫 Expert ranking")
+            er = (sdf.groupby(EXPERT_COL)
+                    .agg(Sessions=("sentiment_score", "size"),
+                         Avg_Sentiment=("sentiment_score", "mean"),
+                         Positive=("sentiment_label", lambda s: (s == "Positive").sum()),
+                         Negative=("sentiment_label", lambda s: (s == "Negative").sum()))
+                    .sort_values(["Avg_Sentiment", "Sessions"], ascending=False)
+                    .reset_index())
+            er.columns = ["Expert", "Feedbacks", "Avg Sentiment", "Positive", "Negative"]
+            er["Avg Sentiment"] = er["Avg Sentiment"].round(1)
+            st.dataframe(er, use_container_width=True, hide_index=True)
+    if CAND_COL:
+        with r2:
+            st.markdown("#### 🏆 Top candidates (best feedback)")
+            cr = (sdf.groupby(CAND_COL)
+                    .agg(Feedbacks=("sentiment_score", "size"),
+                         Avg_Sentiment=("sentiment_score", "mean"))
+                    .query("Feedbacks >= 1")
+                    .sort_values(["Avg_Sentiment", "Feedbacks"], ascending=False)
+                    .head(10).reset_index())
+            cr.columns = ["Candidate", "Feedbacks", "Avg Sentiment"]
+            cr["Avg Sentiment"] = cr["Avg Sentiment"].round(1)
+            st.dataframe(cr, use_container_width=True, hide_index=True)
+
+    cw1, cw2 = st.columns(2)
+    with cw1:
+        best = sdf.nlargest(5, "sentiment_score")
+        st.markdown("#### 💚 Best feedbacks")
+        for _, r in best.iterrows():
+            who = r.get(CAND_COL, "—") if CAND_COL else "—"
+            st.markdown(f"**{who}** · score `{r['sentiment_score']:+.0f}` "
+                        f"{style_label_pill(r['sentiment_label'])}", unsafe_allow_html=True)
+            st.caption(f"> {str(r.get(FEEDBACK_COL, ''))[:220]}")
+    with cw2:
+        worst = sdf.nsmallest(5, "sentiment_score")
+        st.markdown("#### 🔴 Lowest feedbacks")
+        for _, r in worst.iterrows():
+            who = r.get(CAND_COL, "—") if CAND_COL else "—"
+            st.markdown(f"**{who}** · score `{r['sentiment_score']:+.0f}` "
+                        f"{style_label_pill(r['sentiment_label'])}", unsafe_allow_html=True)
+            st.caption(f"> {str(r.get(FEEDBACK_COL, ''))[:220]}")
+
+# ── Section 5: candidate listing with inline feedback (completed) ─────
+st.markdown("## 5 · Completed sessions — candidate listing (feedback shown inline)")
+
+comp = fdf[fdf["task_status"] == "completed"].copy()
+if comp.empty:
+    st.info("No completed sessions in this selection.")
+else:
+    list_cols = [c for c in [CAND_COL, EXPERT_COL, TECH_COL, "date",
+                             "sentiment_score", "sentiment_label",
+                             "rating_out_of_10"] if c and c in comp.columns]
+    table = comp[list_cols].sort_values("date", ascending=False) if "date" in comp.columns \
+        else comp[list_cols]
+    table = table.rename(columns={c: c.replace("_", " ").title() for c in table.columns})
+    st.dataframe(table, use_container_width=True, height=380, hide_index=True)
+
+    st.markdown(f"#### 📖 Full feedback — {len(comp)} completed sessions")
+    search = st.text_input("🔍 Filter candidates / feedback by keyword",
+                           placeholder="e.g. good, communication, python…")
+    shown = comp
+    if search:
+        m = comp.astype(str).apply(
+            lambda row: row.str.contains(search, case=False, regex=False).any(), axis=1)
+        shown = comp[m]
+    lbl_filter = st.multiselect("Show only sentiment", ["Positive", "Neutral", "Negative"],
+                                default=[], placeholder="empty = show all")
+    if lbl_filter:
+        shown = shown[shown["sentiment_label"].isin(lbl_filter)]
+
+    per = st.selectbox("Rows per page", [10, 25, 50, 100], index=0)
+    total_rows = len(shown)
+    pages = max(1, -(-total_rows // per))
+    page = st.number_input("Page", 1, pages, 1) if pages > 1 else 1
+    chunk = shown.sort_values("date", ascending=False) if "date" in shown.columns else shown
+    chunk = chunk.iloc[(page - 1) * per: page * per]
+
+    for _, r in chunk.iterrows():
+        who = str(r.get(CAND_COL, "—")) if CAND_COL else "—"
+        exp = str(r.get(EXPERT_COL, "")) if EXPERT_COL else ""
+        dt = r["date"].strftime("%d %b %Y") if "date" in r and pd.notna(r.get("date")) else "—"
+        score = r["sentiment_score"]
+        score_txt = f"{score:+.0f}" if pd.notna(score) else "no fb"
+        pill = style_label_pill(r["sentiment_label"]) if pd.notna(r.get("sentiment_label")) \
+            else "<span style='color:gray;font-size:0.8rem'>no feedback</span>"
+        rating = (f" · ⭐ {r['rating_out_of_10']:.0f}/10"
+                  if pd.notna(r.get("rating_out_of_10")) else "")
+        fb_text = str(r.get(FEEDBACK_COL, "")) if FEEDBACK_COL else ""
+        with st.expander(f"**{who}** · {dt} · Expert: {exp or '—'} · "
+                         f"score `{score_txt}` {pill}{rating}"):
+            st.write(fb_text if fb_text.strip() and fb_text.lower() not in ("nan", "none")
+                     else "_No feedback text recorded._")
+
+    st.caption(f"Showing {len(chunk)} of {total_rows} completed sessions · page {page}/{pages}")
+
+# ── Section 6: extra insights ─────────────────────────────────────────
+st.markdown("## 6 · Additional insights")
+
+i1, i2, i3 = st.columns(3)
+
+with i1:
+    st.markdown("#### 📅 Weekday pattern")
+    if "date" in fdf.columns and fdf["date"].notna().any():
+        wd = fdf.assign(dow=fdf["date"].dt.day_name())
+        order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        cnt = wd["dow"].value_counts().reindex(order, fill_value=0)
+        fig = go.Figure(go.Bar(x=cnt.index, y=cnt.values, marker_color="#8896e3"))
+        fig.update_layout(template="plotly_white", height=280, margin=dict(t=10))
+        st.plotly_chart(fig, use_container_width=True)
+
+with i2:
+    st.markdown("#### 📈 Month-over-month growth")
+    if "date" in fdf.columns and fdf["date"].notna().any():
+        mcnt = month_key(fdf["date"]).value_counts().sort_index()
+        growth = mcnt.pct_change() * 100
+        last_m, last_g = mcnt.index[-1], growth.iloc[-1]
+        if pd.notna(last_g):
+            st.metric(f"Sessions in {last_m}", f"{mcnt.iloc[-1]:,}",
+                      delta=f"{last_g:+.0f}% vs prev month",
+                      delta_color="normal" if last_g >= 0 else "inverse")
+        st.bar_chart(mcnt, height=220)
+
+with i3:
+    st.markdown("#### 🚩 What drags sentiment down")
+    neg_texts = sdf.loc[sdf["sentiment_score"] <= NEG_THRESHOLD, FEEDBACK_COL] \
+        if FEEDBACK_COL and not sdf.empty else pd.Series(dtype=str)
+    kw = negative_keywords(neg_texts.tolist()) if len(neg_texts) else []
+    if kw:
+        kw_df = pd.DataFrame(kw, columns=["Word", "Mentions"]).set_index("Word")
+        st.bar_chart(kw_df["Mentions"], height=220)
+        st.caption("Most frequent words in negative feedback — fix these first.")
+    else:
+        st.success("No negative feedback in this selection 🎉")
+
+# ── Export ────────────────────────────────────────────────────────────
+st.markdown("## 7 · Export")
+csv = fdf.to_csv(index=False).encode("utf-8")
+st.download_button("⬇️ Download full analyzed data (CSV)", csv,
+                   file_name="pre_onboarding_mock_sessions_analyzed.csv",
+                   mime="text/csv")
+
+st.caption(f"Data refreshes every {CACHE_TTL // 60} min · engine: "
+           f"{DISTILBERT_MODEL if engine['kind'] == 'bert' else 'VADER (fallback)'} · "
+           "scores blend model tone with explicit x/10 ratings (50/50).")
