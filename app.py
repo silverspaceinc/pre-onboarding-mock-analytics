@@ -121,6 +121,57 @@ STATUS_FILTER = {  # sidebar label -> task_status value
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  AUTHENTICATION LAYER  (identical to the main dashboard's contract)
+#  Secrets needed:  VIZVA_USERNAME / VIZVA_PASSWORD   (plus API_KEY / BASE_URL)
+#  Session times out after 8 hours of inactivity.
+# ═══════════════════════════════════════════════════════════════════════
+
+_SESSION_TIMEOUT = 8 * 3600
+
+
+def login():
+    st.title("Vizva Secure Login")
+    username = st.text_input("Username")
+    password = st.text_input("Password", type="password")
+
+    if st.button("Login"):
+        try:
+            valid_user = st.secrets["VIZVA_USERNAME"]
+            valid_pass = st.secrets["VIZVA_PASSWORD"]
+        except KeyError:
+            st.error("Login secrets (VIZVA_USERNAME / VIZVA_PASSWORD) not configured. "
+                     "Please add them to your Streamlit secrets.")
+            return
+
+        if username.strip() == valid_user.strip() and password == valid_pass:
+            st.session_state["authenticated"] = True
+            st.session_state["last_activity"] = datetime.now()
+            st.rerun()
+        else:
+            st.error("Invalid credentials")
+
+
+def _check_session():
+    """Return True if user is authenticated and session is still valid."""
+    if not st.session_state.get("authenticated", False):
+        return False
+
+    last = st.session_state.get("last_activity")
+    if last is None:
+        st.session_state["last_activity"] = datetime.now()
+        return True
+
+    elapsed = (datetime.now() - last).total_seconds()
+    if elapsed > _SESSION_TIMEOUT:
+        st.session_state["authenticated"] = False
+        st.session_state.pop("last_activity", None)
+        return False
+
+    st.session_state["last_activity"] = datetime.now()
+    return True
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  DATA — fetch & normalize (mirrors the main dashboard's pipeline)
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -465,6 +516,11 @@ TECH_COL = pick_col(fdf, ["candidate_technology", "technology", "tech_canon"])
 
 fdf = analyze_sentiment(fdf, FEEDBACK_COL)
 
+# ── Login gate — everything below runs only when authenticated ────────
+if not _check_session():
+    login()
+    st.stop()
+
 # ── Section 1: headline KPIs ──────────────────────────────────────────
 st.markdown("## 1 · Totals")
 k = st.columns(6)
@@ -524,7 +580,9 @@ else:
     daily = fdf.groupby(fdf["date"].dt.date).size().reset_index(name="Sessions")
     daily.columns = ["Date", "Sessions"]
     daily_c = completed.groupby(completed["date"].dt.date).size().reset_index(name="Completed")
+    daily_c.columns = ["Date", "Completed"]   # groupby key comes back as lowercase 'date'
     daily = daily.merge(daily_c, on="Date", how="left").fillna(0)
+    daily["Completed"] = daily["Completed"].astype(int)
     c3, c4 = st.columns([3, 2])
     with c3:
         fig2 = go.Figure()
