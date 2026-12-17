@@ -520,10 +520,12 @@ TIER_FS_CSS = """
   [data-testid='stMainBlockContainer'],section.main .block-container{
     padding:0.5rem 1rem!important;max-width:100vw!important}
   h1,h2,h3,h4,p,span,div,li,button{color:#e9edf5!important}
+  .vz-tier-letter,.vz-tier-letter *{-webkit-text-fill-color:#1a1a1a!important;color:#1a1a1a!important}
   .vz-tier-row{display:flex;height:calc((100vh - 84px)/5);margin-bottom:8px;
     box-sizing:border-box;overflow:hidden}
   .vz-tier-letter{flex:0 0 110px;display:flex;align-items:center;justify-content:center;
-    font-weight:800;font-size:3rem;border-radius:8px 0 0 8px;color:#1a1a1a}
+    font-weight:800;font-size:3rem;border-radius:8px 0 0 8px;color:#1a1a1a!important;
+    -webkit-text-fill-color:#1a1a1a}
   .vz-tier-slot{flex:1;padding:8px 16px;overflow-y:auto;background:rgba(255,255,255,0.04);
     border:1px solid rgba(255,255,255,0.10);border-radius:0 8px 8px 0}
   .vz-chip{display:inline-block;margin:4px;padding:6px 14px;border-radius:8px;
@@ -710,7 +712,7 @@ with st.sidebar:
         dmin = target_df["date"].min().date()
         dmax = target_df["date"].max().date()
         drange = st.date_input("Date range", value=(dmin, dmax),
-                               min_value=dmin, max_value=dmax)
+                               min_value=dmin, max_value=dmax, key="vz_date_range")
         if isinstance(drange, tuple) and len(drange) == 2:
             d_from, d_to = pd.Timestamp(drange[0]), pd.Timestamp(drange[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
         else:
@@ -719,7 +721,7 @@ with st.sidebar:
         d_from, d_to = None, None
 
     statuses = st.multiselect("Task status", list(STATUS_FILTER.keys()),
-                              default=list(STATUS_FILTER.keys()))
+                              default=list(STATUS_FILTER.keys()), key="vz_status_ms")
     st.caption("ℹ️ Rescheduled sessions are excluded from this dashboard.")
 
     engine = load_sentiment_engine()
@@ -1152,41 +1154,6 @@ warn = target_df.attrs.get("api_warning")
 if warn:
     st.warning(warn)
 
-# ── Sidebar ───────────────────────────────────────────────────────────
-with st.sidebar:
-    st.header("Filters")
-    if "date" in target_df.columns and target_df["date"].notna().any():
-        dmin = target_df["date"].min().date()
-        dmax = target_df["date"].max().date()
-        drange = st.date_input("Date range", value=(dmin, dmax),
-                               min_value=dmin, max_value=dmax)
-        if isinstance(drange, tuple) and len(drange) == 2:
-            d_from, d_to = pd.Timestamp(drange[0]), pd.Timestamp(drange[1]) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-        else:
-            d_from, d_to = pd.Timestamp(dmin), pd.Timestamp(dmax) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-    else:
-        d_from, d_to = None, None
-
-    statuses = st.multiselect("Task status", list(STATUS_FILTER.keys()),
-                              default=list(STATUS_FILTER.keys()))
-    st.caption("ℹ️ Rescheduled sessions are excluded from this dashboard.")
-
-    engine = load_sentiment_engine()
-    engine_badge = {"bert": "🤖 DistilBERT (SST-2)", "vader": "📦 VADER fallback",
-                    "none": "⚠️ none available"}[engine["kind"]]
-    st.caption("Sentiment engine: " + engine_badge)
-
-# apply filters
-fdf = target_df.copy()
-if d_from is not None and "date" in fdf.columns:
-    fdf = fdf[(fdf["date"] >= d_from) & (fdf["date"] <= d_to)]
-if statuses:
-    keep = {STATUS_FILTER[s] for s in statuses}
-    fdf = fdf[fdf["task_status"].isin(keep)]
-
-# exclude rescheduled sessions entirely (per product decision)
-_rescheduled_ct = int((fdf["task_status"] == "rescheduled").sum())
-fdf = fdf[fdf["task_status"] != "rescheduled"].copy()
 
 FEEDBACK_COL = pick_col(fdf, ["feedback", "Feedback", "feedback_text", "case_feedback",
                               "expert_feedback", "comments", "remark", "remarks"])
