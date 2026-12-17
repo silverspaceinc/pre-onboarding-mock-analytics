@@ -954,12 +954,11 @@ def tier_of(avg_score):
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner="Updating candidate tier cache...")
-def update_tier_cache(df_bytes, cand_col):
+def update_tier_cache(feed_df, cand_col):
     """OLAP-style incremental rollup: only candidates missing from the JSON
     cache get computed; everything else is served as-is. No model calls —
     sentiment scores are already computed/cached upstream."""
-    import io
-    df = pd.read_pickle(io.BytesIO(df_bytes))
+    df = feed_df
     tier_cache = {}
     try:
         if os.path.exists(TIER_CACHE_PATH):
@@ -1006,8 +1005,8 @@ st.caption("S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 ·
 if sdf.empty or not CAND_COL:
     st.info("Tier list needs analysed feedback — none in this selection.")
 else:
-    tier_bytes = io.BytesIO(sdf[[CAND_COL, "sentiment_score"]].to_pickle())
-    tier_cache, tier_added = update_tier_cache(tier_bytes, CAND_COL)
+    tier_cache, tier_added = update_tier_cache(
+        sdf[[CAND_COL, "sentiment_score"]].copy(), CAND_COL)
     if tier_added:
         st.caption(f"🆕 {tier_added} new candidate(s) added to the tier cache this run.")
 
