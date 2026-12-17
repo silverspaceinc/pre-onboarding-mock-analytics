@@ -91,7 +91,7 @@ API_BACKOFF = 1.6
 API_CONNECT_TIMEOUT = 10
 API_READ_TIMEOUT = 40
 
-TASK_ORDER = ["completed", "rescheduled", "cancelled", "pending"]
+TASK_ORDER = ["completed", "cancelled", "pending"]   # rescheduled excluded from this app
 TASK_LABEL = {"completed": "Completed", "rescheduled": "Rescheduled",
               "cancelled": "Cancelled", "pending": "Pending"}
 TASK_CLR = {"completed": "#2ecc71", "rescheduled": "#f39c12",
@@ -112,10 +112,9 @@ NEG_THRESHOLD = -20.0
 RATING_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/\s*10|out\s*of\s*10|\bof\s*10\b)", re.I)
 SOLO_RE = re.compile(r"\brating\s*[:=\-]?\s*(\d+(?:\.\d+)?)\s*(?:/|out of)?\s*(?:10)?\b", re.I)
 
-STATUS_FILTER = {  # sidebar label -> task_status value
+STATUS_FILTER = {  # sidebar label -> task_status value (rescheduled excluded)
     "Completed": "completed",
     "Pending": "pending",
-    "Rescheduled": "rescheduled",
     "Cancelled": "cancelled",
 }
 
@@ -254,7 +253,8 @@ def normalize(df):
     if "task_status" in df.columns:
         df["task_status"] = (df["task_status"].fillna("pending").astype(str)
                              .str.strip().str.lower().replace("not done", "pending"))
-        df.loc[~df["task_status"].isin(TASK_ORDER), "task_status"] = "pending"
+        df.loc[~df["task_status"].isin(("completed", "rescheduled", "cancelled", "pending")),
+               "task_status"] = "pending"
     if "support_name" in df.columns:
         df["support_name"] = df["support_name"].astype(str).str.strip()
     return df
@@ -498,6 +498,7 @@ with st.sidebar:
 
     statuses = st.multiselect("Task status", list(STATUS_FILTER.keys()),
                               default=list(STATUS_FILTER.keys()))
+    st.caption("ℹ️ Rescheduled sessions are excluded from this dashboard.")
 
     engine = load_sentiment_engine()
     engine_badge = {"bert": "🤖 DistilBERT (SST-2)", "vader": "📦 VADER fallback",
@@ -511,6 +512,10 @@ if d_from is not None and "date" in fdf.columns:
 if statuses:
     keep = {STATUS_FILTER[s] for s in statuses}
     fdf = fdf[fdf["task_status"].isin(keep)]
+
+# exclude rescheduled sessions entirely (per product decision)
+_rescheduled_ct = int((fdf["task_status"] == "rescheduled").sum())
+fdf = fdf[fdf["task_status"] != "rescheduled"].copy()
 
 FEEDBACK_COL = pick_col(fdf, ["feedback", "Feedback", "feedback_text", "case_feedback",
                               "expert_feedback", "comments", "remark", "remarks"])
@@ -565,9 +570,9 @@ rated = fdf["rating_out_of_10"].dropna()
 k[0].metric("Total Sessions", f"{total:,}")
 k[1].metric("Completed", f"{len(completed):,}", delta=f"{comp_rate:.0f}% rate",
             delta_color="off")
-k[2].metric("Rescheduled", int((fdf["task_status"] == "rescheduled").sum()))
-k[3].metric("Cancelled", int((fdf["task_status"] == "cancelled").sum()))
-k[4].metric("Pending", int((fdf["task_status"] == "pending").sum()))
+k[2].metric("Cancelled", int((fdf["task_status"] == "cancelled").sum()))
+k[3].metric("Pending", int((fdf["task_status"] == "pending").sum()))
+k[4].metric("Feedbacks Analysed", f"{len(fdf['sentiment_score'].dropna()):,}")
 k[5].metric("Avg Sentiment", f"{avg_sent:+.1f}" if pd.notna(avg_sent) else "—",
             delta="DistilBERT + /10 blend" if engine["kind"] == "bert" else
                   ("VADER + /10 blend" if engine["kind"] == "vader" else ""),
