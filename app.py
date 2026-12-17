@@ -447,9 +447,9 @@ def negative_keywords(texts, top_n=15):
 
 
 def style_label_pill(lbl):
-    color = SENT_CLR.get(lbl, "#95a5a6")
-    return (f"<span style='background:{color}22;color:{color};border:1px solid {color}55;"
-            f"padding:1px 8px;border-radius:10px;font-size:0.8rem;font-weight:600'>{lbl}</span>")
+    """Markdown-safe sentiment badge (Streamlit labels don't render raw HTML)."""
+    icon = {"Positive": "🟢", "Negative": "🔴", "Neutral": "🟡"}.get(lbl, "⚪")
+    return f"{icon} **{lbl}**"
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -692,23 +692,48 @@ else:
             cr["Avg Sentiment"] = cr["Avg Sentiment"].round(1)
             st.dataframe(cr, use_container_width=True, hide_index=True)
 
-    cw1, cw2 = st.columns(2)
-    with cw1:
-        best = sdf.nlargest(5, "sentiment_score")
-        st.markdown("#### 💚 Best feedbacks")
-        for _, r in best.iterrows():
-            who = r.get(CAND_COL, "—") if CAND_COL else "—"
-            st.markdown(f"**{who}** · score `{r['sentiment_score']:+.0f}` "
-                        f"{style_label_pill(r['sentiment_label'])}", unsafe_allow_html=True)
-            st.caption(f"> {str(r.get(FEEDBACK_COL, ''))[:220]}")
-    with cw2:
-        worst = sdf.nsmallest(5, "sentiment_score")
-        st.markdown("#### 🔴 Lowest feedbacks")
-        for _, r in worst.iterrows():
-            who = r.get(CAND_COL, "—") if CAND_COL else "—"
-            st.markdown(f"**{who}** · score `{r['sentiment_score']:+.0f}` "
-                        f"{style_label_pill(r['sentiment_label'])}", unsafe_allow_html=True)
-            st.caption(f"> {str(r.get(FEEDBACK_COL, ''))[:220]}")
+    # ── Scrollable feed of ALL candidate feedbacks, best on top ──
+    st.markdown("#### 💬 All candidate feedback — scrollable, best on top")
+    order = st.radio("Sort by", ["Sentiment score (high → low)",
+                                 "Sentiment score (low → high)",
+                                 "Date (newest first)"],
+                     horizontal=True)
+    feed = sdf.copy()
+    if "date" in feed.columns:
+        feed["_dt"] = feed["date"]
+    else:
+        feed["_dt"] = pd.NaT
+    if order.startswith("Sentiment (high") or order.startswith("Sentiment score (high"):
+        feed = feed.sort_values(["sentiment_score"], ascending=False)
+    elif order.startswith("Sentiment score (low"):
+        feed = feed.sort_values(["sentiment_score"], ascending=True)
+    else:
+        feed = feed.sort_values("_dt", ascending=False, na_position="last")
+
+    feed_search = st.text_input("🔍 Filter by candidate / feedback keyword",
+                                placeholder="e.g. python, communication…")
+    if feed_search:
+        m = feed.astype(str).apply(
+            lambda row: row.str.contains(feed_search, case=False, regex=False).any(), axis=1)
+        feed = feed[m]
+
+    with st.container(height=620, border=True):
+        for _, r in feed.iterrows():
+            who = str(r.get(CAND_COL, "—")) if CAND_COL else "—"
+            exp = str(r.get(EXPERT_COL, "")) if EXPERT_COL else ""
+            dt = r["_dt"].strftime("%d %b %Y") if pd.notna(r.get("_dt")) else "—"
+            score = r["sentiment_score"]
+            rating = (f" · ⭐ {r['rating_out_of_10']:.0f}/10"
+                      if pd.notna(r.get("rating_out_of_10")) else "")
+            fb_text = str(r.get(FEEDBACK_COL, "")) if FEEDBACK_COL else ""
+            st.markdown(
+                f"**{who}** · {dt} · Expert: {exp or '—'} · "
+                f"score `{score:+.0f}` {style_label_pill(r['sentiment_label'])}{rating}"
+            )
+            st.caption((fb_text[:400] + "…") if len(fb_text) > 400
+                       else (fb_text or "_No feedback text recorded._"))
+            st.divider()
+    st.caption(f"Showing all {len(feed)} feedbacks with analysed sentiment.")
 
 # ── Section 5: candidate listing with inline feedback (completed) ─────
 st.markdown("## 5 · Completed sessions — candidate listing (feedback shown inline)")
