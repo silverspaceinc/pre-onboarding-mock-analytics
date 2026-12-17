@@ -45,6 +45,7 @@ from datetime import datetime, date
 import pandas as pd
 import requests
 import streamlit as st
+from streamlit.components.v1 import html as components_html
 
 # ── NLTK bootstrap (VADER fallback — same approach as the main dashboard) ──
 import nltk
@@ -1005,14 +1006,72 @@ st.caption("S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 ·
 if sdf.empty or not CAND_COL:
     st.info("Tier list needs analysed feedback — none in this selection.")
 else:
-    # ── Fullscreen toggle ──
-    if "tier_full" not in st.session_state:
-        st.session_state.tier_full = False
-    fc1, fc2 = st.columns([4, 1])
-    with fc2:
-        toggle_lbl = "✖ Exit fullscreen" if st.session_state.tier_full else "⛶ Fullscreen"
-        if st.button(toggle_lbl, use_container_width=True):
-            st.session_state.tier_full = not st.session_state.tier_full
+    # ── Monitor fullscreen controls (browser Fullscreen API) ──
+    components_html(
+        """
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button onclick="vzFsEnter()" style="cursor:pointer;padding:6px 16px;border-radius:8px;
+            border:1px solid rgba(255,255,255,0.25);background:rgba(255,255,255,0.08);
+            color:inherit;font-size:0.88rem">⛶ Monitor Fullscreen</button>
+          <button onclick="vzFsExit()" style="cursor:pointer;padding:6px 16px;border-radius:8px;
+            border:1px solid rgba(255,255,255,0.25);background:rgba(255,255,255,0.08);
+            color:inherit;font-size:0.88rem">✖ Exit Fullscreen</button>
+        </div>
+        <script>
+        (function () {
+          var P, D;
+          try { P = window.parent.document; } catch (e) { P = document; }
+          D = P.documentElement || document.documentElement;
+
+          function fsCss() {
+            return [
+              "[data-testid='stHeader']{display:none!important}",
+              "[data-testid='stSidebar']{display:none!important}",
+              "[data-testid='stSidebarCollapsed']{display:none!important}",
+              ".vz-jumpbar{display:none!important}",
+              "[data-testid='stMainBlockContainer']{padding:0.75rem 1.25rem!important;max-width:100%!important}",
+              "section.main .block-container{padding:0.75rem 1.25rem!important;max-width:100%!important}",
+              "body.vz-monitor-fs .vz-tier-row{height:calc((100vh - 110px)/5)}",
+              "body.vz-monitor-fs .vz-tier-letter{flex:0 0 110px;font-size:3rem!important}",
+              "body.vz-monitor-fs .vz-tier-slot{min-height:0!important;height:100%;padding:10px 16px!important}",
+              "body.vz-monitor-fs .vz-chip{font-size:1.25rem!important;padding:8px 16px!important;margin:5px}"
+            ].join('\\n');
+          }
+          function addFsStyle() {
+            var s = P.getElementById('vz-fs-style');
+            if (!s) { s = P.createElement('style'); s.id = 'vz-fs-style'; P.head.appendChild(s); }
+            s.textContent = fsCss();
+            P.body.classList.add('vz-monitor-fs');
+          }
+          function enter() {
+            try {
+              var fn = D.requestFullscreen || D.webkitRequestFullscreen || D.msRequestFullscreen;
+              if (fn) { var r = fn.call(D); if (r && r.catch) r.catch(function () {}); }
+            } catch (e) {}
+            try { addFsStyle(); } catch (e) {}
+            try {
+              var t = P.getElementById('sec-tier');
+              if (t && t.scrollIntoView) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            } catch (e) {}
+          }
+          function exit() {
+            try {
+              var fn = P.exitFullscreen || P.webkitExitFullscreen;
+              if (fn && P.fullscreenElement) fn.call(P);
+            } catch (e) {}
+            try {
+              P.body.classList.remove('vz-monitor-fs');
+              var s = P.getElementById('vz-fs-style');
+              if (s) s.remove();
+            } catch (e) {}
+          }
+          window.vzFsEnter = enter;
+          window.vzFsExit = exit;
+        })();
+        </script>
+        """,
+        height=48,
+    )
 
     tier_cache, tier_added = update_tier_cache(
         sdf[[CAND_COL, "sentiment_score"]].copy(), CAND_COL)
@@ -1024,37 +1083,33 @@ else:
         buckets.setdefault(info.get("tier", "D"), []).append(
             (name, info.get("avg_sentiment", 0)))
 
+    tier_style = (
+        "<style>"
+        ".vz-tier-row{display:flex;margin-bottom:6px}"
+        ".vz-tier-letter{flex:0 0 64px;display:flex;align-items:center;justify-content:center;"
+        "font-weight:800;font-size:1.6rem;border-radius:8px 0 0 8px;color:#1a1a1a}"
+        ".vz-tier-slot{flex:1;min-height:56px;padding:6px 10px;overflow-y:auto;"
+        "background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);"
+        "border-radius:0 8px 8px 0}"
+        ".vz-chip{display:inline-block;margin:3px;padding:4px 10px;border-radius:8px;"
+        "background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);font-size:0.85rem}"
+        "</style>"
+    )
     rows_html = ""
     empty_slot = "<span style='opacity:0.4;font-size:0.85rem'>— no candidates yet —</span>"
-    # fullscreen mode -> bigger board
-    slot_h = "76vh" if st.session_state.tier_full else "56px"
-    letter_fs = "2.6rem" if st.session_state.tier_full else "1.6rem"
-    chip_fs = "1.15rem" if st.session_state.tier_full else "0.85rem"
-    row_mb = "10px" if st.session_state.tier_full else "6px"
     for t, _, color in TIER_DEFS:
         members = sorted(buckets.get(t, []), key=lambda x: -x[1])
         chips = "".join(
-            f"<span title='score {s:+.0f}' style='display:inline-block;margin:4px;"
-            f"padding:6px 12px;border-radius:8px;background:rgba(255,255,255,0.08);"
-            f"border:1px solid rgba(255,255,255,0.18);font-size:{chip_fs}'>"
+            f"<span class='vz-chip' title='score {s:+.0f}'>"
             f"{name}&nbsp;<b style='opacity:0.65'>{s:+.0f}</b></span>"
             for name, s in members)
         slot_html = chips if chips else empty_slot
         rows_html += (
-            f"<div style='display:flex;margin-bottom:{row_mb}'>"
-            f"<div style='flex:0 0 84px;display:flex;align-items:center;justify-content:center;"
-            f"background:{color};color:#1a1a1a;font-weight:800;font-size:{letter_fs};"
-            f"border-radius:8px 0 0 8px'>{t}</div>"
-            f"<div style='flex:1;overflow-y:auto;background:rgba(255,255,255,0.04);"
-            f"border:1px solid rgba(255,255,255,0.10);border-radius:0 8px 8px 0;"
-            f"padding:8px 12px;display:flex;flex-wrap:wrap;align-content:flex-start;"
-            f"{'min-height:56px' if not st.session_state.tier_full else ''}'>{slot_html}"
-            f"</div></div>")
-    if st.session_state.tier_full:
-        st.markdown(f"<div style='height:72vh;overflow-y:auto'>{rows_html}</div>",
-                    unsafe_allow_html=True)
-    else:
-        st.markdown(rows_html, unsafe_allow_html=True)
+            f"<div class='vz-tier-row'>"
+            f"<div class='vz-tier-letter' style='background:{color}'>{t}</div>"
+            f"<div class='vz-tier-slot'>{slot_html}</div></div>")
+    st.markdown(tier_style + "<div class='vz-tier-board'>" + rows_html + "</div>",
+                unsafe_allow_html=True)
 
     tier_tbl = pd.DataFrame(
         [{"Candidate": n, "Tier": i.get("tier"), "Avg Sentiment": i.get("avg_sentiment"),
