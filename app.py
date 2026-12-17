@@ -595,8 +595,9 @@ st.markdown(
       <a href="#sec-rankings">4 · Rankings</a>
       <a href="#sec-feedback">💬 All Feedback</a>
       <a href="#sec-completed">5 · Completed</a>
-      <a href="#sec-insights">6 · Insights</a>
-      <a href="#sec-export">7 · Export</a>
+      <a href="#sec-pending">6 · Pending</a>
+      <a href="#sec-insights">7 · Insights</a>
+      <a href="#sec-export">8 · Export</a>
     </div>
     """,
     unsafe_allow_html=True,
@@ -834,7 +835,7 @@ else:
                        else (fb_text or "_No feedback text recorded._"))
             st.divider()
 
-# ── Section 5: completed sessions overview ────────────────────────────
+# ── Section 5: status listings — completed & pending ──────────────────
 st.markdown('<a id="sec-completed"></a>', unsafe_allow_html=True)
 st.markdown("## 5 · Completed sessions — overview table")
 
@@ -852,9 +853,35 @@ else:
     st.caption(f"{len(comp)} completed sessions — scroll the table for all rows; "
                f"individual feedbacks are in 💬 All candidate feedback above.")
 
+# ── Pending sessions — who is still waiting ───────────────────────────
+st.markdown('<a id="sec-pending"></a>', unsafe_allow_html=True)
+st.markdown("## 6 · Pending sessions — awaiting scheduling / completion")
+
+pend = fdf[fdf["task_status"] == "pending"].copy()
+if pend.empty:
+    st.success("No pending sessions in this selection 🎉")
+else:
+    p_list_cols = [c for c in [CAND_COL, EXPERT_COL, TECH_COL, "date"] if c and c in pend.columns]
+    ptable = pend[p_list_cols]
+    if "date" in ptable.columns:
+        ptable = ptable.sort_values("date", ascending=False)
+        ptable["_days_waiting"] = (pd.Timestamp.now().normalize() -
+                                   ptable["date"].dt.normalize()).dt.days
+    ptable = ptable.rename(columns={c: c.replace("_", " ").title()
+                                    for c in ptable.columns})
+    st.dataframe(ptable, use_container_width=True, height=360, hide_index=True)
+    if "_days_waiting" in ptable.columns:
+        oldest = ptable["Days Waiting"].max()
+        overdue = int((ptable["Days Waiting"] >= 7).sum())
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Pending Sessions", len(ptable))
+        p2.metric("Oldest Waiting", f"{int(oldest)} days" if pd.notna(oldest) else "—")
+        p3.metric("Waiting ≥ 7 Days", overdue)
+        st.caption("Older pending sessions bubble up by date — chase the ≥ 7 days ones first.")
+
 # ── Section 6: extra insights ─────────────────────────────────────────
 st.markdown('<a id="sec-insights"></a>', unsafe_allow_html=True)
-st.markdown("## 6 · Additional insights")
+st.markdown("## 7 · Additional insights")
 
 i1, i2, i3 = st.columns(3)
 
@@ -894,7 +921,7 @@ with i3:
 
 # ── Export ────────────────────────────────────────────────────────────
 st.markdown('<a id="sec-export"></a>', unsafe_allow_html=True)
-st.markdown("## 7 · Export")
+st.markdown("## 8 · Export")
 csv = fdf.to_csv(index=False).encode("utf-8")
 st.download_button("⬇️ Download full analyzed data (CSV)", csv,
                    file_name="pre_onboarding_mock_sessions_analyzed.csv",
