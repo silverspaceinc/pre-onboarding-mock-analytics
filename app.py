@@ -1005,6 +1005,15 @@ st.caption("S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 ·
 if sdf.empty or not CAND_COL:
     st.info("Tier list needs analysed feedback — none in this selection.")
 else:
+    # ── Fullscreen toggle ──
+    if "tier_full" not in st.session_state:
+        st.session_state.tier_full = False
+    fc1, fc2 = st.columns([4, 1])
+    with fc2:
+        toggle_lbl = "✖ Exit fullscreen" if st.session_state.tier_full else "⛶ Fullscreen"
+        if st.button(toggle_lbl, use_container_width=True):
+            st.session_state.tier_full = not st.session_state.tier_full
+
     tier_cache, tier_added = update_tier_cache(
         sdf[[CAND_COL, "sentiment_score"]].copy(), CAND_COL)
     if tier_added:
@@ -1017,25 +1026,35 @@ else:
 
     rows_html = ""
     empty_slot = "<span style='opacity:0.4;font-size:0.85rem'>— no candidates yet —</span>"
+    # fullscreen mode -> bigger board
+    slot_h = "76vh" if st.session_state.tier_full else "56px"
+    letter_fs = "2.6rem" if st.session_state.tier_full else "1.6rem"
+    chip_fs = "1.15rem" if st.session_state.tier_full else "0.85rem"
+    row_mb = "10px" if st.session_state.tier_full else "6px"
     for t, _, color in TIER_DEFS:
         members = sorted(buckets.get(t, []), key=lambda x: -x[1])
         chips = "".join(
-            f"<span title='score {s:+.0f}' style='display:inline-block;margin:3px;"
-            f"padding:4px 10px;border-radius:8px;background:rgba(255,255,255,0.08);"
-            f"border:1px solid rgba(255,255,255,0.18);font-size:0.85rem'>"
+            f"<span title='score {s:+.0f}' style='display:inline-block;margin:4px;"
+            f"padding:6px 12px;border-radius:8px;background:rgba(255,255,255,0.08);"
+            f"border:1px solid rgba(255,255,255,0.18);font-size:{chip_fs}'>"
             f"{name}&nbsp;<b style='opacity:0.65'>{s:+.0f}</b></span>"
             for name, s in members)
         slot_html = chips if chips else empty_slot
         rows_html += (
-            f"<div style='display:flex;margin-bottom:6px'>"
-            f"<div style='flex:0 0 64px;display:flex;align-items:center;justify-content:center;"
-            f"background:{color};color:#1a1a1a;font-weight:800;font-size:1.6rem;"
+            f"<div style='display:flex;margin-bottom:{row_mb}'>"
+            f"<div style='flex:0 0 84px;display:flex;align-items:center;justify-content:center;"
+            f"background:{color};color:#1a1a1a;font-weight:800;font-size:{letter_fs};"
             f"border-radius:8px 0 0 8px'>{t}</div>"
-            f"<div style='flex:1;min-height:56px;padding:6px 10px;overflow-y:auto;"
-            f"background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);"
-            f"border-radius:0 8px 8px 0'>{slot_html}"
+            f"<div style='flex:1;overflow-y:auto;background:rgba(255,255,255,0.04);"
+            f"border:1px solid rgba(255,255,255,0.10);border-radius:0 8px 8px 0;"
+            f"padding:8px 12px;display:flex;flex-wrap:wrap;align-content:flex-start;"
+            f"{'min-height:56px' if not st.session_state.tier_full else ''}'>{slot_html}"
             f"</div></div>")
-    st.markdown(rows_html, unsafe_allow_html=True)
+    if st.session_state.tier_full:
+        st.markdown(f"<div style='height:72vh;overflow-y:auto'>{rows_html}</div>",
+                    unsafe_allow_html=True)
+    else:
+        st.markdown(rows_html, unsafe_allow_html=True)
 
     tier_tbl = pd.DataFrame(
         [{"Candidate": n, "Tier": i.get("tier"), "Avg Sentiment": i.get("avg_sentiment"),
