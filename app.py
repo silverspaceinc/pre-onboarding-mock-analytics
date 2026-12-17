@@ -414,6 +414,10 @@ def analyze_sentiment(df, feedback_col):
 
     df.loc[has_fb, "sentiment_score"] = combined
     df["sentiment_label"] = df["sentiment_score"].apply(sentiment_label)
+    # coerce to numeric — the column starts as object (None) and pandas keeps
+    # that dtype, which breaks nlargest/sorting downstream
+    df["sentiment_score"] = pd.to_numeric(df["sentiment_score"], errors="coerce")
+    df["rating_out_of_10"] = pd.to_numeric(df["rating_out_of_10"], errors="coerce")
     return df
 
 
@@ -601,7 +605,9 @@ else:
 # ── Section 3: sentiment analysis ─────────────────────────────────────
 st.markdown("## 3 · Feedback sentiment (completed sessions)")
 
-sdf = fdf[fdf["sentiment_score"].notna()].copy()
+sdf = fdf.copy()
+sdf["sentiment_score"] = pd.to_numeric(sdf["sentiment_score"], errors="coerce")
+sdf = sdf[sdf["sentiment_score"].notna()].copy()
 if sdf.empty:
     st.info("No feedback available for sentiment analysis in this selection.")
 else:
