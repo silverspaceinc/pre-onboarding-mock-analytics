@@ -998,10 +998,13 @@ def update_tier_cache(feed_df, cand_col):
 
 st.markdown('<a id="sec-tier"></a>', unsafe_allow_html=True)
 st.markdown("## 9 · Candidate Tier List")
-st.caption("S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 · C ≥ −40 · D < −40). "
-           "Built OLAP-style: each candidate is scored once and stored in "
-           "`candidate_tier_cache.json` — returning candidates are never re-analyzed, "
-           "only new ones get added.")
+st.markdown(
+    "<p class='vz-tier-caption' style='color:#cbd5e1;font-size:0.92rem;margin:0'>"
+    "S-tier = best feedback sentiment (S ≥ 80 · A ≥ 40 · B ≥ 0 · C ≥ −40 · D < −40). "
+    "Built OLAP-style: each candidate is scored once and stored in "
+    "<code>candidate_tier_cache.json</code> — returning candidates are never re-analyzed, "
+    "only new ones get added.</p>",
+    unsafe_allow_html=True)
 
 if sdf.empty or not CAND_COL:
     st.info("Tier list needs analysed feedback — none in this selection.")
@@ -1010,12 +1013,12 @@ else:
     components_html(
         """
         <div style="display:flex;gap:8px;justify-content:flex-end">
-          <button onclick="vzFsEnter()" style="cursor:pointer;padding:6px 16px;border-radius:8px;
-            border:1px solid rgba(255,255,255,0.25);background:rgba(255,255,255,0.08);
-            color:inherit;font-size:0.88rem">⛶ Monitor Fullscreen</button>
-          <button onclick="vzFsExit()" style="cursor:pointer;padding:6px 16px;border-radius:8px;
-            border:1px solid rgba(255,255,255,0.25);background:rgba(255,255,255,0.08);
-            color:inherit;font-size:0.88rem">✖ Exit Fullscreen</button>
+          <button onclick="vzFsEnter()" style="cursor:pointer;padding:7px 18px;border-radius:8px;
+            border:1px solid #8fb3ff;background:#2f6fed;color:#ffffff;font-weight:600;
+            font-size:0.9rem">⛶ Monitor Fullscreen</button>
+          <button onclick="vzFsExit()" style="cursor:pointer;padding:7px 18px;border-radius:8px;
+            border:1px solid rgba(255,255,255,0.35);background:rgba(255,255,255,0.14);
+            color:#f4f7fc;font-weight:600;font-size:0.9rem">✖ Exit Fullscreen</button>
         </div>
         <script>
         (function () {
@@ -1029,12 +1032,17 @@ else:
               "[data-testid='stSidebar']{display:none!important}",
               "[data-testid='stSidebarCollapsed']{display:none!important}",
               ".vz-jumpbar{display:none!important}",
-              "[data-testid='stMainBlockContainer']{padding:0.75rem 1.25rem!important;max-width:100%!important}",
-              "section.main .block-container{padding:0.75rem 1.25rem!important;max-width:100%!important}",
-              "body.vz-monitor-fs .vz-tier-row{height:calc((100vh - 110px)/5)}",
-              "body.vz-monitor-fs .vz-tier-letter{flex:0 0 110px;font-size:3rem!important}",
-              "body.vz-monitor-fs .vz-tier-slot{min-height:0!important;height:100%;padding:10px 16px!important}",
-              "body.vz-monitor-fs .vz-chip{font-size:1.25rem!important;padding:8px 16px!important;margin:5px}"
+              "[data-testid='stMainBlockContainer']{padding:0.6rem 1.25rem!important;max-width:100%!important}",
+              "section.main .block-container{padding:0.6rem 1.25rem!important;max-width:100%!important}",
+              "section[data-testid='stMain'] > div{height:100vh!important;overflow:hidden!important}",
+              "h1,h2,h3,h4,p,span,div,li{color:#e9edf5!important}",
+              ".vz-tier-caption{display:none!important}",
+              ".vz-tier-row{height:calc((100vh - 96px)/5);margin-bottom:8px;box-sizing:border-box;overflow:hidden}",
+              ".vz-tier-letter{flex:0 0 110px;font-size:3rem!important}",
+              ".vz-tier-slot{min-height:0!important;height:100%;padding:8px 16px!important;overflow-y:auto}",
+              ".vz-chip{font-size:1.25rem!important;padding:8px 16px!important;margin:5px;color:#f4f7fc!important}",
+              ".vz-chip b{color:#ffffff!important}",
+              ".vz-tier-empty{color:rgba(233,237,245,0.75)!important;font-size:1rem!important}"
             ].join('\\n');
           }
           function addFsStyle() {
@@ -1103,7 +1111,8 @@ else:
             f"<span class='vz-chip' title='score {s:+.0f}'>"
             f"{name}&nbsp;<b style='opacity:0.65'>{s:+.0f}</b></span>"
             for name, s in members)
-        slot_html = chips if chips else empty_slot
+        slot_html = chips if chips else \
+            "<span class='vz-tier-empty' style='opacity:0.75;color:#cbd5e1;font-size:0.85rem'>— no candidates yet —</span>"
         rows_html += (
             f"<div class='vz-tier-row'>"
             f"<div class='vz-tier-letter' style='background:{color}'>{t}</div>"
