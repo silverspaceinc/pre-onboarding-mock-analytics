@@ -525,7 +525,35 @@ if not _check_session():
     login()
     st.stop()
 
+# ── Jump bar — buttons that scroll straight to each insight ──────────
+st.markdown(
+    """
+    <style>
+      .vz-jumpbar { position: -webkit-sticky; position: sticky; top: 3.2rem; z-index: 1000;
+        display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border-radius: 12px;
+        background: rgba(20, 22, 29, 0.92); border: 1px solid rgba(255, 255, 255, 0.12);
+        margin: 0.4rem 0 1rem 0; }
+      .vz-jumpbar a { text-decoration: none; font-size: 0.82rem; padding: 4px 12px;
+        border-radius: 999px; background: rgba(255, 255, 255, 0.07); color: #e7eaf3;
+        border: 1px solid rgba(255, 255, 255, 0.14); white-space: nowrap; }
+      .vz-jumpbar a:hover { background: rgba(255, 255, 255, 0.18); }
+    </style>
+    <div class="vz-jumpbar">
+      <a href="#sec-totals">1 · Totals</a>
+      <a href="#sec-counts">2 · Counts</a>
+      <a href="#sec-sentiment">3 · Sentiment</a>
+      <a href="#sec-rankings">4 · Rankings</a>
+      <a href="#sec-feedback">💬 All Feedback</a>
+      <a href="#sec-completed">5 · Completed</a>
+      <a href="#sec-insights">6 · Insights</a>
+      <a href="#sec-export">7 · Export</a>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
 # ── Section 1: headline KPIs ──────────────────────────────────────────
+st.markdown('<a id="sec-totals"></a>', unsafe_allow_html=True)
 st.markdown("## 1 · Totals")
 k = st.columns(6)
 total = len(fdf)
@@ -550,6 +578,7 @@ st.caption(f"📝 {len(fdf['sentiment_score'].dropna()):,} feedbacks analysed ·
            + (f" · avg rating {rated.mean():.1f}/10" if len(rated) else ""))
 
 # ── Section 2: month-wise & date-wise counts ──────────────────────────
+st.markdown('<a id="sec-counts"></a>', unsafe_allow_html=True)
 st.markdown("## 2 · Session counts — month-wise & date-wise")
 
 if "date" not in fdf.columns or fdf["date"].notna().sum() == 0:
@@ -603,6 +632,7 @@ else:
         st.dataframe(recent, use_container_width=True, height=300, hide_index=True)
 
 # ── Section 3: sentiment analysis ─────────────────────────────────────
+st.markdown('<a id="sec-sentiment"></a>', unsafe_allow_html=True)
 st.markdown("## 3 · Feedback sentiment (completed sessions)")
 
 sdf = fdf.copy()
@@ -660,6 +690,7 @@ else:
         st.bar_chart(rb.set_index("Rating (/10)")["Sessions"], height=220)
 
 # ── Section 4: rankings ───────────────────────────────────────────────
+st.markdown('<a id="sec-rankings"></a>', unsafe_allow_html=True)
 st.markdown("## 4 · Rankings by sentiment score")
 
 if sdf.empty:
@@ -692,23 +723,21 @@ else:
             cr["Avg Sentiment"] = cr["Avg Sentiment"].round(1)
             st.dataframe(cr, use_container_width=True, hide_index=True)
 
-    # ── Scrollable feed of ALL candidate feedbacks, best on top ──
-    st.markdown("#### 💬 All candidate feedback — scrollable, best on top")
-    order = st.radio("Sort by", ["Sentiment score (high → low)",
-                                 "Sentiment score (low → high)",
-                                 "Date (newest first)"],
+    # ── Scrollable feed of ALL candidate feedbacks, latest on top ──
+    st.markdown('<a id="sec-feedback"></a>', unsafe_allow_html=True)
+    st.markdown("#### 💬 All candidate feedback — scrollable, latest on top")
+    order = st.radio("Sort by", ["Date (newest first)",
+                                 "Sentiment score (high → low)",
+                                 "Sentiment score (low → high)"],
                      horizontal=True)
     feed = sdf.copy()
-    if "date" in feed.columns:
-        feed["_dt"] = feed["date"]
-    else:
-        feed["_dt"] = pd.NaT
-    if order.startswith("Sentiment (high") or order.startswith("Sentiment score (high"):
-        feed = feed.sort_values(["sentiment_score"], ascending=False)
-    elif order.startswith("Sentiment score (low"):
-        feed = feed.sort_values(["sentiment_score"], ascending=True)
-    else:
+    feed["_dt"] = feed["date"] if "date" in feed.columns else pd.NaT
+    if order.startswith("Date"):
         feed = feed.sort_values("_dt", ascending=False, na_position="last")
+    elif order.startswith("Sentiment score (high"):
+        feed = feed.sort_values(["sentiment_score"], ascending=False)
+    else:
+        feed = feed.sort_values(["sentiment_score"], ascending=True)
 
     feed_search = st.text_input("🔍 Filter by candidate / feedback keyword",
                                 placeholder="e.g. python, communication…")
@@ -717,8 +746,29 @@ else:
             lambda row: row.str.contains(feed_search, case=False, regex=False).any(), axis=1)
         feed = feed[m]
 
+    # automatic pagination — stays usable as completed sessions grow
+    PER_PAGE = 25
+    total_feed = len(feed)
+    feed_pages = max(1, -(-total_feed // PER_PAGE))
+    if "feed_page" not in st.session_state:
+        st.session_state.feed_page = 1
+    feed_page = min(st.session_state.feed_page, feed_pages)
+
+    f_prev, f_mid, f_next = st.columns([1, 2, 1])
+    with f_prev:
+        if st.button("⬅️ Prev", disabled=feed_page <= 1, use_container_width=True):
+            st.session_state.feed_page -= 1
+    with f_mid:
+        st.markdown(f"<p style='text-align:center;margin:0.45rem 0'>"
+                    f"Page <b>{feed_page}</b> / {feed_pages} · {total_feed} feedbacks</p>",
+                    unsafe_allow_html=True)
+    with f_next:
+        if st.button("Next ➡️", disabled=feed_page >= feed_pages, use_container_width=True):
+            st.session_state.feed_page += 1
+
+    chunk = feed.iloc[(feed_page - 1) * PER_PAGE: feed_page * PER_PAGE]
     with st.container(height=620, border=True):
-        for _, r in feed.iterrows():
+        for _, r in chunk.iterrows():
             who = str(r.get(CAND_COL, "—")) if CAND_COL else "—"
             exp = str(r.get(EXPERT_COL, "")) if EXPERT_COL else ""
             dt = r["_dt"].strftime("%d %b %Y") if pd.notna(r.get("_dt")) else "—"
@@ -733,10 +783,10 @@ else:
             st.caption((fb_text[:400] + "…") if len(fb_text) > 400
                        else (fb_text or "_No feedback text recorded._"))
             st.divider()
-    st.caption(f"Showing all {len(feed)} feedbacks with analysed sentiment.")
 
-# ── Section 5: candidate listing with inline feedback (completed) ─────
-st.markdown("## 5 · Completed sessions — candidate listing (feedback shown inline)")
+# ── Section 5: completed sessions overview ────────────────────────────
+st.markdown('<a id="sec-completed"></a>', unsafe_allow_html=True)
+st.markdown("## 5 · Completed sessions — overview table")
 
 comp = fdf[fdf["task_status"] == "completed"].copy()
 if comp.empty:
@@ -748,47 +798,12 @@ else:
     table = comp[list_cols].sort_values("date", ascending=False) if "date" in comp.columns \
         else comp[list_cols]
     table = table.rename(columns={c: c.replace("_", " ").title() for c in table.columns})
-    st.dataframe(table, use_container_width=True, height=380, hide_index=True)
-
-    st.markdown(f"#### 📖 Full feedback — {len(comp)} completed sessions")
-    search = st.text_input("🔍 Filter candidates / feedback by keyword",
-                           placeholder="e.g. good, communication, python…")
-    shown = comp
-    if search:
-        m = comp.astype(str).apply(
-            lambda row: row.str.contains(search, case=False, regex=False).any(), axis=1)
-        shown = comp[m]
-    lbl_filter = st.multiselect("Show only sentiment", ["Positive", "Neutral", "Negative"],
-                                default=[], placeholder="empty = show all")
-    if lbl_filter:
-        shown = shown[shown["sentiment_label"].isin(lbl_filter)]
-
-    per = st.selectbox("Rows per page", [10, 25, 50, 100], index=0)
-    total_rows = len(shown)
-    pages = max(1, -(-total_rows // per))
-    page = st.number_input("Page", 1, pages, 1) if pages > 1 else 1
-    chunk = shown.sort_values("date", ascending=False) if "date" in shown.columns else shown
-    chunk = chunk.iloc[(page - 1) * per: page * per]
-
-    for _, r in chunk.iterrows():
-        who = str(r.get(CAND_COL, "—")) if CAND_COL else "—"
-        exp = str(r.get(EXPERT_COL, "")) if EXPERT_COL else ""
-        dt = r["date"].strftime("%d %b %Y") if "date" in r and pd.notna(r.get("date")) else "—"
-        score = r["sentiment_score"]
-        score_txt = f"{score:+.0f}" if pd.notna(score) else "no fb"
-        pill = style_label_pill(r["sentiment_label"]) if pd.notna(r.get("sentiment_label")) \
-            else "<span style='color:gray;font-size:0.8rem'>no feedback</span>"
-        rating = (f" · ⭐ {r['rating_out_of_10']:.0f}/10"
-                  if pd.notna(r.get("rating_out_of_10")) else "")
-        fb_text = str(r.get(FEEDBACK_COL, "")) if FEEDBACK_COL else ""
-        with st.expander(f"**{who}** · {dt} · Expert: {exp or '—'} · "
-                         f"score `{score_txt}` {pill}{rating}"):
-            st.write(fb_text if fb_text.strip() and fb_text.lower() not in ("nan", "none")
-                     else "_No feedback text recorded._")
-
-    st.caption(f"Showing {len(chunk)} of {total_rows} completed sessions · page {page}/{pages}")
+    st.dataframe(table, use_container_width=True, height=420, hide_index=True)
+    st.caption(f"{len(comp)} completed sessions — scroll the table for all rows; "
+               f"individual feedbacks are in 💬 All candidate feedback above.")
 
 # ── Section 6: extra insights ─────────────────────────────────────────
+st.markdown('<a id="sec-insights"></a>', unsafe_allow_html=True)
 st.markdown("## 6 · Additional insights")
 
 i1, i2, i3 = st.columns(3)
@@ -828,6 +843,7 @@ with i3:
         st.success("No negative feedback in this selection 🎉")
 
 # ── Export ────────────────────────────────────────────────────────────
+st.markdown('<a id="sec-export"></a>', unsafe_allow_html=True)
 st.markdown("## 7 · Export")
 csv = fdf.to_csv(index=False).encode("utf-8")
 st.download_button("⬇️ Download full analyzed data (CSV)", csv,
