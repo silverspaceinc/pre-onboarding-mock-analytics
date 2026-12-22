@@ -421,6 +421,10 @@ def analyze_sentiment(df, feedback_col):
     fb = df[feedback_col]
     has_fb = fb.notna() & (fb.astype(str).str.strip() != "") & \
              (~fb.astype(str).str.strip().str.lower().isin(["nan", "none"]))
+    # expert feedback sentiment only exists for COMPLETED sessions — pending/
+    # cancelled rows are never eligible for sentiment or tier placement
+    if "task_status" in df.columns:
+        has_fb = has_fb & (df["task_status"].astype(str).str.strip().str.lower() == "completed")
 
     # 1) ratings out of 10 -> 0..10, then mapped to -100..+100
     ratings = fb.where(has_fb).apply(rating_out_of_10)
@@ -503,7 +507,7 @@ def style_label_pill(lbl):
 #  CANDIDATE TIER LIST (OLAP-style: incremental rollup, cached in JSON)
 # ═══════════════════════════════════════════════════════════════════════
 
-TIER_CACHE_PATH = os.environ.get("TIER_CACHE_PATH", "candidate_tier_cache.json")
+TIER_CACHE_PATH = os.environ.get("TIER_CACHE_PATH", "candidate_tier_cache_v2.json")
 TIER_DEFS = [  # (tier, min_score_inclusive, color)
     ("S", 80,  "#ff7f7f"), ("A", 40, "#ffbf7f"), ("B", 0, "#ffdf7f"),
     ("C", -40, "#ffff7f"), ("D", -101, "#bfff7f"),
@@ -624,8 +628,12 @@ def render_tier_section(sdf, cand_col, fullscreen=False):
         st.info("Tier list needs analysed feedback — none in this selection.")
         return
 
+    # OLAP eligibility: ONLY completed sessions count toward tier placement
+    tier_df = sdf
+    if "task_status" in sdf.columns:
+        tier_df = sdf[sdf["task_status"].astype(str).str.lower() == "completed"]
     tier_cache, tier_added = update_tier_cache(
-        sdf[[cand_col, "sentiment_score"]].copy(), cand_col)
+        tier_df[[cand_col, "sentiment_score"]].copy(), cand_col)
     if tier_added and not fullscreen:
         st.caption(f"🆕 {tier_added} new candidate(s) added to the tier cache this run.")
 
