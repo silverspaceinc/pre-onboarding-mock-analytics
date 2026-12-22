@@ -421,10 +421,6 @@ def analyze_sentiment(df, feedback_col):
     fb = df[feedback_col]
     has_fb = fb.notna() & (fb.astype(str).str.strip() != "") & \
              (~fb.astype(str).str.strip().str.lower().isin(["nan", "none"]))
-    # expert feedback sentiment only exists for COMPLETED sessions — pending/
-    # cancelled rows are never eligible for sentiment or tier placement
-    if "task_status" in df.columns:
-        has_fb = has_fb & (df["task_status"].astype(str).str.strip().str.lower() == "completed")
 
     # 1) ratings out of 10 -> 0..10, then mapped to -100..+100
     ratings = fb.where(has_fb).apply(rating_out_of_10)
@@ -878,20 +874,32 @@ else:
         st.markdown("**Last 15 active days**")
         st.dataframe(recent, use_container_width=True, height=300, hide_index=True)
 
-# ── Section 3: sentiment analysis ─────────────────────────────────────
+# ── Section 3: sentiment analysis (by session status) ─────────────────
 st.markdown('<a id="sec-sentiment"></a>', unsafe_allow_html=True)
-st.markdown("## 3 · Feedback sentiment (completed sessions)")
+st.markdown("## 3 · Feedback sentiment")
+st.caption("Sentiment is computed for every session that carries expert feedback — "
+           "completed, pending and cancelled alike (cancellation reasons and pending "
+           "remarks are signal too). Tier placement in Section 9 still uses completed "
+           "sessions only.")
 
-if sdf.empty:
-    st.info("No feedback available for sentiment analysis in this selection.")
+_sent_status = st.selectbox("Session status", ["Completed", "Pending", "Cancelled", "All"],
+                            index=0, key="sent_status_sel")
+if _sent_status == "All":
+    s3df = sdf
 else:
-    pos = int((sdf["sentiment_score"] >= POS_THRESHOLD).sum())
-    neu = int(((sdf["sentiment_score"] > NEG_THRESHOLD) &
-               (sdf["sentiment_score"] < POS_THRESHOLD)).sum())
-    neg = int((sdf["sentiment_score"] <= NEG_THRESHOLD).sum())
+    s3df = sdf[sdf["task_status"].astype(str).str.strip().str.lower() == _sent_status.lower()]
+
+if s3df.empty:
+    st.info("No feedback available for " + _sent_status.lower() +
+            " sessions in this selection.")
+else:
+    pos = int((s3df["sentiment_score"] >= POS_THRESHOLD).sum())
+    neu = int(((s3df["sentiment_score"] > NEG_THRESHOLD) &
+               (s3df["sentiment_score"] < POS_THRESHOLD)).sum())
+    neg = int((s3df["sentiment_score"] <= NEG_THRESHOLD).sum())
 
     s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Avg Sentiment Score", f"{sdf['sentiment_score'].mean():+.1f}")
+    s1.metric("Avg Sentiment Score", f"{s3df['sentiment_score'].mean():+.1f}")
     s2.metric("Positive (≥ +20)", pos)
     s3.metric("Neutral (−20..+20)", neu)
     s4.metric("Negative (≤ −20)", neg)
@@ -902,16 +910,17 @@ else:
                                values=[pos, neu, neg], hole=0.55,
                                marker=dict(colors=[SENT_CLR[l] for l in
                                                    ["Positive", "Neutral", "Negative"]])))
-        fig.update_layout(title="Sentiment split", template="plotly_white", height=300)
+        fig.update_layout(title="Sentiment split — " + _sent_status.lower(),
+                          template="plotly_white", height=300)
         st.plotly_chart(fig, use_container_width=True)
     with e2:
-        fig = px.histogram(sdf, x="sentiment_score", nbins=20,
+        fig = px.histogram(s3df, x="sentiment_score", nbins=20,
                            title="Score distribution (−100..+100)")
         fig.update_layout(template="plotly_white", height=300)
         st.plotly_chart(fig, use_container_width=True)
     with e3:
-        if "date" in sdf.columns and sdf["date"].notna().any():
-            tr = (sdf.assign(month=month_key(sdf["date"]))
+        if "date" in s3df.columns and s3df["date"].notna().any():
+            tr = (s3df.assign(month=month_key(s3df["date"]))
                     .groupby("month")["sentiment_score"].mean().reset_index())
             fig = go.Figure(go.Scatter(x=tr["month"], y=tr["sentiment_score"],
                                        mode="lines+markers", line=dict(color="#5b6ee1")))
@@ -921,7 +930,7 @@ else:
                               height=300, yaxis_range=[-105, 105])
             st.plotly_chart(fig, use_container_width=True)
 
-    both = sdf[sdf["rating_out_of_10"].notna()].copy()
+    both = s3df[s3df["rating_out_of_10"].notna()].copy()
     if not both.empty:
         st.markdown("**⭐ Explicit x/10 ratings found in feedback** — these are blended "
                     "50/50 with the model tone score.")
@@ -1019,8 +1028,10 @@ else:
             rating = (f" · ⭐ {r['rating_out_of_10']:.0f}/10"
                       if pd.notna(r.get("rating_out_of_10")) else "")
             fb_text = str(r.get(FEEDBACK_COL, "")) if FEEDBACK_COL else ""
+            stat = str(r.get("task_status", "")).strip().title() or "—"
+            stat_ic = {"Completed": "✅", "Pending": "⏳", "Cancelled": "❌"}.get(stat, "•")
             st.markdown(
-                f"**{who}** · {dt} · Expert: {exp or '—'} · "
+                f"**{who}** · {dt} · {stat_ic} {stat} · Expert: {exp or '—'} · "
                 f"score `{score:+.0f}` {style_label_pill(r['sentiment_label'])}{rating}"
             )
             st.caption((fb_text[:400] + "…") if len(fb_text) > 400
