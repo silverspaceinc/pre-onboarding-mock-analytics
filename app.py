@@ -133,19 +133,28 @@ _SESSION_TIMEOUT = 8 * 3600
 
 def login():
     st.title("Vizva Secure Login")
-    username = st.text_input("Username")
-    password = st.text_input("Password", type="password")
+    # st.form makes the submit ATOMIC: the 2-minute auto-refresh fragment
+    # cannot interrupt a login attempt mid-run (a bare st.button click gets
+    # clobbered by a background rerun, which surfaced as a false
+    # "Invalid credentials" even for the correct password).
+    with st.form("vz_login_form"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Login", use_container_width=True)
 
-    if st.button("Login"):
+    if submitted:
         try:
-            valid_user = st.secrets["VIZVA_USERNAME"]
-            valid_pass = st.secrets["VIZVA_PASSWORD"]
+            valid_user = str(st.secrets["VIZVA_USERNAME"])
+            valid_pass = str(st.secrets["VIZVA_PASSWORD"])
         except KeyError:
             st.error("Login secrets (VIZVA_USERNAME / VIZVA_PASSWORD) not configured. "
                      "Please add them to your Streamlit secrets.")
             return
 
-        if username.strip() == valid_user.strip() and password == valid_pass:
+        entered_user = username.strip().casefold()
+        entered_pass = password.strip()
+        if (entered_user == valid_user.strip().casefold()
+                and entered_pass == valid_pass.strip()):
             st.session_state["authenticated"] = True
             st.session_state["last_activity"] = datetime.now()
             st.rerun()
