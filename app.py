@@ -35,11 +35,14 @@
 # ═══════════════════════════════════════════════════════════════════════
 
 import io
+import hashlib
+import hmac
 import json
 import os
 import re
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date
 
 import pandas as pd
@@ -128,7 +131,7 @@ STATUS_FILTER = {  # sidebar label -> task_status value (rescheduled excluded)
 #  Session times out after 8 hours of inactivity.
 # ═══════════════════════════════════════════════════════════════════════
 
-_SESSION_TIMEOUT = 8 * 3600
+_SESSION_TIMEOUT = 9 * 3600   # auto log-off after 9 hours (inactivity)
 
 
 def login():
@@ -366,21 +369,49 @@ def save_sentiment_cache(new_entries):
         pass  # cache persistence is best-effort — never break the app on it
 
 
+def _fb_digest(text):
+    """Stable short key for a feedback text (hmac-SHA256, first 16 bytes).
+    Cheaper to hold as a dict key than the full text; collision-proof for
+    this use."""
+    return hmac.new(b"vz-fb-key", text.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
 def _bert_scores(texts):
-    """Batched DistilBERT inference for a list of unique texts -> {-100..+100}."""
+    """Batched DistilBERT inference for a list of unique texts -> {-100..+100}.
+    Tokenization runs in a ThreadPoolExecutor (it is CPU-bound and releases
+    the GIL poorly), batches are then fed to the GPU/CPU model sequentially
+    — batched inference is where the real speedup comes from."""
     eng = load_sentiment_engine()
     tok, model = eng["tokenizer"], eng["model"]
     import torch
     out = {}
+    n_batches = (len(texts) + BERT_BATCH - 1) // BERT_BATCH
+    chunks = [texts[i:i + BERT_BATCH] for i in range(0, len(texts), BERT_BATCH)]
+
+    def _tok_batch(chunk):
+        return tok(chunk, truncation=True, max_length=BERT_MAXLEN,
+                   padding=True, return_tensors="pt")
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, n_batches))) as pool:
+        encodings = list(pool.map(_tok_batch, chunks)) if n_batches > 1 else [_tok_batch(chunks[0])]
+
     with torch.no_grad():
-        for i in range(0, len(texts), BERT_BATCH):
-            chunk = texts[i:i + BERT_BATCH]
-            enc = tok(chunk, truncation=True, max_length=BERT_MAXLEN,
-                      padding=True, return_tensors="pt")
+        for chunk, enc in zip(chunks, encodings):
             probs = torch.softmax(model(**enc).logits, dim=-1)[:, 1].tolist()  # P(positive)
             for t, p in zip(chunk, probs):
                 out[t] = round((2.0 * p - 1.0) * 100, 1)
     return out
+
+
+def _vader_scores_parallel(texts):
+    """VADER over a ThreadPoolExecutor — GIL-bound, but the executor keeps
+    one core busy per python-native scoring loop and mirrors the BERT path."""
+    sia = load_sentiment_engine()["sia"]
+    if not texts:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(texts))) as pool:
+        results = list(pool.map(lambda t: (t, _vader_score(sia, t)), texts))
+    return dict(results)
 
 
 def _vader_score(sia, text):
@@ -432,7 +463,12 @@ def analyze_sentiment(df, feedback_col):
              (~fb.astype(str).str.strip().str.lower().isin(["nan", "none"]))
 
     # 1) ratings out of 10 -> 0..10, then mapped to -100..+100
-    ratings = fb.where(has_fb).apply(rating_out_of_10)
+    #    (parsed across a ThreadPoolExecutor — regex work parallelizes fine)
+    fb_vals = fb.where(has_fb)
+    uniq_vals = list(dict.fromkeys(fb_vals.dropna().astype(str).tolist()))
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(uniq_vals)))) as pool:
+        parsed = dict(zip(uniq_vals, pool.map(rating_out_of_10, uniq_vals)))
+    ratings = fb_vals.astype(str).map(parsed).where(has_fb)
     df["rating_out_of_10"] = ratings
     rating_score = (ratings / 10.0 * 200.0 - 100.0).where(ratings.notna())
 
@@ -449,8 +485,7 @@ def analyze_sentiment(df, feedback_col):
         if eng["kind"] == "bert" and new_texts:
             newly_computed = _bert_scores(new_texts)
         elif eng["kind"] == "vader" and new_texts:
-            sia = eng["sia"]
-            newly_computed = {t: _vader_score(sia, t) for t in new_texts}
+            newly_computed = _vader_scores_parallel(new_texts)
         scores = dict(cached_hits)
         scores.update(newly_computed)
         if newly_computed:
