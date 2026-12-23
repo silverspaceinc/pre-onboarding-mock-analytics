@@ -700,6 +700,26 @@ st.markdown(
 )
 
 target_df = get_target_df()
+st.session_state["data_fetched_at"] = datetime.now().strftime("%d %b %Y, %H:%M")
+
+
+@st.fragment(run_every="120s")
+def _auto_refresh():
+    """Every 2 minutes: drop the data caches and rerun the whole app.
+    Server-side rerun only — login state and widget selections survive."""
+    last = st.session_state.get("last_auto_refresh")
+    now = time.time()
+    if last is None:
+        st.session_state["last_auto_refresh"] = now
+        return
+    if now - last >= 115:
+        st.session_state["last_auto_refresh"] = now
+        fetch_all_data.clear()
+        get_target_df.clear()
+        st.rerun(scope="app")
+
+
+_auto_refresh()
 
 if target_df.empty:
     st.warning("No rows found for support type “" + SUPPORT_TARGET + "”. "
@@ -716,7 +736,8 @@ with st.sidebar:
     st.header("Filters")
     if "date" in target_df.columns and target_df["date"].notna().any():
         dmin = target_df["date"].min().date()
-        dmax = target_df["date"].max().date()
+        # extend the selectable end to TODAY so newly added sessions are in range
+        dmax = max(target_df["date"].max().date(), date.today())
         drange = st.date_input("Date range", value=(dmin, dmax),
                                min_value=dmin, max_value=dmax, key="vz_date_range")
         if isinstance(drange, tuple) and len(drange) == 2:
@@ -736,6 +757,14 @@ with st.sidebar:
     engine_badge = {"bert": "🤖 DistilBERT (SST-2)", "vader": "📦 VADER fallback",
                     "none": "⚠️ none available"}[engine["kind"]]
     st.caption("Sentiment engine: " + engine_badge)
+
+    # ── Manual refresh: wipe caches and refetch immediately ──
+    if st.button("🔄 Refresh data now", use_container_width=True, key="vz_refresh_btn"):
+        st.cache_data.clear()
+        st.rerun()
+    fetched_at = st.session_state.get("data_fetched_at")
+    st.caption("🕒 Data as of " + (fetched_at or "—")
+               + " · auto-refreshes every 2 min")
 
 # apply filters
 fdf = target_df.copy()
