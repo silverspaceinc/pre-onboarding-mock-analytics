@@ -128,10 +128,10 @@ STATUS_FILTER = {  # sidebar label -> task_status value (rescheduled excluded)
 # ═══════════════════════════════════════════════════════════════════════
 #  AUTHENTICATION LAYER  (identical to the main dashboard's contract)
 #  Secrets needed:  VIZVA_USERNAME / VIZVA_PASSWORD   (plus API_KEY / BASE_URL)
-#  Session times out after 8 hours of inactivity.
+#  Auto log-off is DISABLED — session lasts until the browser tab closes.
 # ═══════════════════════════════════════════════════════════════════════
 
-_SESSION_TIMEOUT = 9 * 3600   # auto log-off after 9 hours (inactivity)
+_SESSION_TIMEOUT = None   # kept for reference; auto log-off is disabled
 
 
 def login():
@@ -166,22 +166,18 @@ def login():
 
 
 def _check_session():
-    """Return True if user is authenticated and session is still valid."""
+    """Return True if the user is authenticated.
+
+    Auto log-off is DISABLED by design: once logged in, the session stays
+    valid for as long as the browser tab is open. Streamlit session state
+    is per-browser-session, so closing the tab (or the browser) ends it
+    naturally — no inactivity timer can surprise the user mid-work."""
     if not st.session_state.get("authenticated", False):
         return False
 
     last = st.session_state.get("last_activity")
     if last is None:
         st.session_state["last_activity"] = datetime.now()
-        return True
-
-    elapsed = (datetime.now() - last).total_seconds()
-    if elapsed > _SESSION_TIMEOUT:
-        st.session_state["authenticated"] = False
-        st.session_state.pop("last_activity", None)
-        return False
-
-    st.session_state["last_activity"] = datetime.now()
     return True
 
 
@@ -392,8 +388,11 @@ def _bert_scores(texts):
         return tok(chunk, truncation=True, max_length=BERT_MAXLEN,
                    padding=True, return_tensors="pt")
 
-    with ThreadPoolExecutor(max_workers=min(4, max(1, n_batches))) as pool:
-        encodings = list(pool.map(_tok_batch, chunks)) if n_batches > 1 else [_tok_batch(chunks[0])]
+    if n_batches > 1:
+        with ThreadPoolExecutor(max_workers=min(4, n_batches)) as pool:
+            encodings = list(pool.map(_tok_batch, chunks))
+    else:
+        encodings = [_tok_batch(chunks[0])]
 
     with torch.no_grad():
         for chunk, enc in zip(chunks, encodings):
@@ -409,6 +408,8 @@ def _vader_scores_parallel(texts):
     sia = load_sentiment_engine()["sia"]
     if not texts:
         return {}
+    if len(texts) < 100:                      # small job — avoid pool overhead
+        return {t: _vader_score(sia, t) for t in texts}
     with ThreadPoolExecutor(max_workers=min(8, len(texts))) as pool:
         results = list(pool.map(lambda t: (t, _vader_score(sia, t)), texts))
     return dict(results)
@@ -447,6 +448,14 @@ def sentiment_color(score):
     return SENT_CLR.get(lbl, "#95a5a6")
 
 
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def analyze_sentiment_cached(df, feedback_col):
+    """Cached wrapper — the sentiment pass (rating regex + model + blend)
+    only re-runs when the underlying data actually changes, not on every
+    widget interaction. This is what keeps the app steady."""
+    return analyze_sentiment(df, feedback_col)
+
+
 def analyze_sentiment(df, feedback_col):
     """Vectorised driver: rating extraction + batched BERT/VADER + blend.
     Sentiment is computed ONLY for completed rows (expert feedback exists
@@ -466,8 +475,11 @@ def analyze_sentiment(df, feedback_col):
     #    (parsed across a ThreadPoolExecutor — regex work parallelizes fine)
     fb_vals = fb.where(has_fb)
     uniq_vals = list(dict.fromkeys(fb_vals.dropna().astype(str).tolist()))
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(uniq_vals)))) as pool:
-        parsed = dict(zip(uniq_vals, pool.map(rating_out_of_10, uniq_vals)))
+    if len(uniq_vals) >= 200:
+        with ThreadPoolExecutor(max_workers=min(8, len(uniq_vals))) as pool:
+            parsed = dict(zip(uniq_vals, pool.map(rating_out_of_10, uniq_vals)))
+    else:
+        parsed = {v: rating_out_of_10(v) for v in uniq_vals}
     ratings = fb_vals.astype(str).map(parsed).where(has_fb)
     df["rating_out_of_10"] = ratings
     rating_score = (ratings / 10.0 * 200.0 - 100.0).where(ratings.notna())
@@ -827,7 +839,7 @@ CAND_COL = pick_col(fdf, ["candidate_name", "case_candidate_name", "candidate_fi
 EXPERT_COL = pick_col(fdf, ["expert_name", "expert_first_name", "expert"])
 TECH_COL = pick_col(fdf, ["candidate_technology", "technology", "tech_canon"])
 
-fdf = analyze_sentiment(fdf, FEEDBACK_COL)
+fdf = analyze_sentiment_cached(fdf.copy(), FEEDBACK_COL)
 
 sdf = fdf.copy()
 sdf["sentiment_score"] = pd.to_numeric(sdf["sentiment_score"], errors="coerce")
@@ -1107,8 +1119,10 @@ else:
                 f"**{who}** · {dt} · {stat_ic} {stat} · Expert: {exp or '—'} · "
                 f"score `{score:+.0f}` {style_label_pill(r['sentiment_label'])}{rating}"
             )
-            st.caption((fb_text[:400] + "…") if len(fb_text) > 400
-                       else (fb_text or "_No feedback text recorded._"))
+            if fb_text and fb_text.strip() and fb_text.strip().lower() not in ("nan", "none"):
+                st.write(fb_text)          # full feedback — never truncated
+            else:
+                st.caption("_No feedback text recorded._")
             st.divider()
 
 # ── Section 5: completed sessions overview ────────────────────────────
